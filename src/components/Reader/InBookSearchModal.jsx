@@ -281,7 +281,7 @@ export function InBookSearchModal({ isOpen, onClose, onSearch, onJumpTo, isSearc
                 </div>
                 {/* 上下文文本高亮显示 */}
                 <div style={{ fontSize: '12px', color: 'var(--text-primary)', lineHeight: 1.4 }}>
-                  {renderHighlightedExcerpt(item.excerpt, keyword)}
+                  {renderHighlightedExcerpt(item.excerpt, resolveHighlightTerm(item.excerpt, keyword, item))}
                 </div>
               </div>
             )
@@ -290,6 +290,18 @@ export function InBookSearchModal({ isOpen, onClose, onSearch, onJumpTo, isSearc
       )}
     </div>
   )
+}
+
+function resolveHighlightTerm(excerpt = '', keyword = '', item = null) {
+  const candidates = [item?.matchText, item?.matchedKeyword, keyword].filter(Boolean)
+  if (!excerpt) return candidates[0] || ''
+  const lowerExcerpt = excerpt.toLowerCase()
+  for (const term of candidates) {
+    if (lowerExcerpt.includes(term.toLowerCase())) {
+      return term
+    }
+  }
+  return item?.matchedKeyword || keyword
 }
 
 function renderHighlightedExcerpt(excerpt = '', keyword = '') {

@@ -1,10 +1,23 @@
-# YouQian书籍阅读器 📚 (V2.2.31)
+# YouQian书籍阅读器 📚 (V2.2.32)
 
-[![Version](https://img.shields.io/badge/version-2.2.31-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-2.2.32-blue.svg)](package.json)
 [![Platform](https://img.shields.io/badge/platform-Windows-lightgrey.svg)](package.json)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](package.json)
 
 **YouQian书籍阅读器 (YouQian Reader)** 是一款专为极致阅读体验打造的跨时代桌面电子书阅读器。它完美支持 **EPUB, MOBI, AZW3, PDF, TXT** 等主流格式，配备如实体纸质书般优雅的双栏流式排版，拥有毫秒级瞬开响应与极速翻页交互。
+
+---
+
+## 🚀 V2.2.32 在线阅读书内离线全文搜索与全模式精准跳转 (Release Notes)
+* **在线阅读器接入离线全文书内搜索**：
+  * 新增主进程离线缓存全文检索通道 `novel-search-offline-cache`（`searchBookOfflineCache`）与 Preload API `novelSearchOfflineCache`，支持 8 并发批处理异步扫描本地 `novel_cache` 已缓存章节正文，零网络请求；
+  * 修复 `OnlineNovelReader` 原未注册 `registerSearchProvider` 导致 `Ctrl+F` / 放大镜全书搜索永远返回“无匹配”的问题，打通“本地目录标题 + 当前章内存正文 + 全书已离线缓存章”三层合并检索与去重排序。
+* **智能章号变体与论坛合集区间穿透匹配**：
+  * 支持对 `第005章` / `第5章` / `第05章` / `第五章` / `第 5 章` 及繁简中文变体的等价模糊检索；
+  * 针对 BBS 论坛合集（如 `【1-5】`），当某章已有离线正文精确命中时自动定位至对应子章节真实所在页，未离线章节仍保留目录区间兜底定位，避免误跳回分卷首章。
+* **全排版模式精准页码定位与命中高亮**：
+  * 适配垂直滚动、左右分页及横向滚动三种排版模式，支持通过多列测算容器与文本 Range 矩形精准计算跨页/跨列命中段所在页码并瞬间跳转；
+  * 命中词自动附带 4 秒高亮度标识，摘要列表支持变体词高亮对齐与切书引用清理。
 
 ---
 

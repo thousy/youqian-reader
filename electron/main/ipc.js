@@ -31,7 +31,7 @@ import {
 import {
   checkBookUpdate, checkAllBooksUpdate, performIncrementalUpdate,
   addSerialBookToShelf, getOrFetchBookChapters, getOrFetchChapterContent,
-  preloadNextChapters, getBookCacheStatus, clearBookOfflineCache,
+  preloadNextChapters, getBookCacheStatus, clearBookOfflineCache, searchBookOfflineCache,
   startOfflineBatchCache, cancelOfflineBatchCache, getOfflineBatchCacheTask,
   searchAlternativeSources, switchBookSource, markBookUpdateRead
 } from './novel/novelUpdater.js'
@@ -728,6 +728,7 @@ export function setupIpcHandlers() {
   ipcMain.handle('novel-preload-chapters', (_, bookId, currentIndex, count) => preloadNextChapters(bookId, currentIndex, count))
   ipcMain.handle('novel-cache-status', (_, bookId) => getBookCacheStatus(bookId))
   ipcMain.handle('novel-clear-cache', (_, bookId) => clearBookOfflineCache(bookId))
+  ipcMain.handle('novel-search-offline-cache', (_, bookId, keyword, options) => searchBookOfflineCache(bookId, keyword, options))
   ipcMain.handle('novel-start-batch-cache', (event, bookId, startIndex, count) => {
     return startOfflineBatchCache(bookId, startIndex, count, (progress) => {
       try {

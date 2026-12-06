@@ -140,6 +140,7 @@ const api = {
   novelPreloadChapters: (bookId, currentIndex, count) => ipcRenderer.invoke('novel-preload-chapters', bookId, currentIndex, count),
   novelCacheStatus: (bookId) => ipcRenderer.invoke('novel-cache-status', bookId),
   novelClearCache: (bookId) => ipcRenderer.invoke('novel-clear-cache', bookId),
+  novelSearchOfflineCache: (bookId, keyword, options) => ipcRenderer.invoke('novel-search-offline-cache', bookId, keyword, options),
   novelStartBatchCache: (bookId, startIndex, count) => ipcRenderer.invoke('novel-start-batch-cache', bookId, startIndex, count),
   novelCancelBatchCache: (bookId) => ipcRenderer.invoke('novel-cancel-batch-cache', bookId),
   novelGetBatchCacheTask: (bookId) => ipcRenderer.invoke('novel-get-batch-cache-task', bookId),

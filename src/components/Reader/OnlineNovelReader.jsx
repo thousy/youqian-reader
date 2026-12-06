@@ -5,14 +5,48 @@ import { OfflineCacheModal } from './OfflineCacheModal'
 import { ReplaceRuleModal } from './ReplaceRuleModal'
 import { NovelDownloadModal } from '../Novel/NovelDownloadModal'
 import { useStore } from '../../store/useStore'
-import { convertChinese } from '../../utils/chineseConverter'
+import { convertChinese, toSimplified, toTraditional } from '../../utils/chineseConverter'
 
-// 高亮渲染函数
-function renderParagraphWithHighlights(para, annotations = [], onAnnotationClick) {
-  if (!para || !annotations || annotations.length === 0) return para
+function escapeRegExp(str = '') {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
 
-  const matchingAnns = annotations.filter(a => a.selectedText && para.includes(a.selectedText))
-  if (matchingAnns.length === 0) return para
+function splitTextWithSearchHighlight(text, searchTerm, keyPrefix) {
+  if (!text || !searchTerm) return text
+  const parts = text.split(new RegExp(`(${escapeRegExp(searchTerm)})`, 'gi'))
+  if (parts.length <= 1) return text
+  const lowerTerm = searchTerm.toLowerCase()
+  return parts.map((part, idx) => {
+    if (part && part.toLowerCase() === lowerTerm) {
+      return (
+        <mark
+          key={`${keyPrefix}-s-${idx}`}
+          className="inbook-search-highlight"
+          style={{
+            backgroundColor: 'rgba(250, 204, 21, 0.48)',
+            color: 'inherit',
+            borderRadius: '3px',
+            padding: '0 2px',
+            boxShadow: '0 0 0 1px rgba(234, 179, 8, 0.45)'
+          }}
+        >
+          {part}
+        </mark>
+      )
+    }
+    return part
+  })
+}
+
+// 高亮渲染函数（支持用户划线批注 + 搜索结果短时高亮）
+function renderParagraphWithHighlights(para, annotations = [], onAnnotationClick, searchTerm = '') {
+  if (!para) return para
+  const hasAnnotations = Array.isArray(annotations) && annotations.length > 0
+  const matchingAnns = hasAnnotations ? annotations.filter(a => a.selectedText && para.includes(a.selectedText)) : []
+
+  if (matchingAnns.length === 0) {
+    return searchTerm ? splitTextWithSearchHighlight(para, searchTerm, 'p') : para
+  }
 
   let segments = [{ text: para, isHighlight: false }]
   for (const ann of matchingAnns) {
@@ -62,12 +96,215 @@ function renderParagraphWithHighlights(para, annotations = [], onAnnotationClick
           onMouseEnter={(e) => (e.currentTarget.style.filter = 'brightness(1.15)')}
           onMouseLeave={(e) => (e.currentTarget.style.filter = 'none')}
         >
-          {seg.text}
+          {searchTerm ? splitTextWithSearchHighlight(seg.text, searchTerm, `ann-${idx}`) : seg.text}
         </mark>
       )
     }
-    return seg.text
+    return searchTerm ? splitTextWithSearchHighlight(seg.text, searchTerm, `seg-${idx}`) : seg.text
   })
+}
+
+const CN_DIGITS = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九']
+const CN_CHAR_MAP = {
+  '零': 0, '〇': 0, '一': 1, '壹': 1, '二': 2, '贰': 2, '两': 2, '兩': 2,
+  '三': 3, '叁': 3, '四': 4, '肆': 4, '五': 5, '伍': 5,
+  '六': 6, '陆': 6, '陸': 6, '七': 7, '柒': 7, '八': 8, '捌': 8, '九': 9, '玖': 9
+}
+const CN_UNIT_MAP = { '十': 10, '拾': 10, '百': 100, '佰': 100, '千': 1000, '仟': 1000, '万': 10000, '萬': 10000 }
+
+function arabicToChineseNum(num) {
+  if (!Number.isInteger(num) || num < 0 || num > 99999) return ''
+  if (num === 0) return '零'
+  if (num < 10) return CN_DIGITS[num]
+  if (num < 20) return '十' + (num % 10 === 0 ? '' : CN_DIGITS[num % 10])
+  const units = ['', '十', '百', '千', '万']
+  const digits = String(num).split('').map(Number)
+  let res = ''
+  let zeroPending = false
+  for (let i = 0; i < digits.length; i++) {
+    const d = digits[i]
+    const unitIdx = digits.length - 1 - i
+    if (d === 0) {
+      zeroPending = true
+    } else {
+      if (zeroPending && res) res += '零'
+      zeroPending = false
+      res += CN_DIGITS[d] + units[unitIdx]
+    }
+  }
+  return res
+}
+
+function chineseToArabicNum(cnStr) {
+  if (!cnStr) return null
+  let total = 0
+  let section = 0
+  let current = 0
+  let hasDigit = false
+  for (const ch of cnStr) {
+    if (ch in CN_CHAR_MAP) {
+      current = CN_CHAR_MAP[ch]
+      hasDigit = true
+    } else if (ch in CN_UNIT_MAP) {
+      const unit = CN_UNIT_MAP[ch]
+      if (unit === 10000) {
+        section = (section + current) * unit
+        total += section
+        section = 0
+        current = 0
+      } else {
+        if (current === 0 && unit === 10 && !hasDigit) current = 1
+        section += current * unit
+        current = 0
+      }
+      hasDigit = true
+    } else {
+      return null
+    }
+  }
+  return hasDigit ? total + section + current : null
+}
+
+function buildOnlineSearchVariants(rawKeyword) {
+  const trimmed = (rawKeyword || '').trim()
+  const contentSet = new Set()
+  const addWithChinese = (str) => {
+    if (!str) return
+    contentSet.add(str)
+    const simp = toSimplified(str)
+    const trad = toTraditional(str)
+    if (simp) contentSet.add(simp)
+    if (trad) contentSet.add(trad)
+  }
+
+  addWithChinese(trimmed)
+
+  let targetChapterNum = null
+  const chapPattern = /^(第?\s*)([0-9]+|[零〇一二三四五六七八九十百千万两壹贰叁肆伍陆柒捌玖拾佰仟萬]+)(\s*[章节回卷集]?)$/
+  const m = trimmed.match(chapPattern)
+  if (m) {
+    const hasPrefixOrSuffix = Boolean((m[1] && m[1].trim()) || (m[3] && m[3].trim()))
+    const numPart = m[2]
+    let parsedNum = null
+    if (/^\d+$/.test(numPart)) {
+      parsedNum = parseInt(numPart, 10)
+    } else {
+      parsedNum = chineseToArabicNum(numPart)
+    }
+    if (parsedNum !== null && parsedNum > 0 && parsedNum < 100000) {
+      targetChapterNum = parsedNum
+      const prefix = m[1]?.trim() ? '第' : ''
+      const suffix = m[3]?.trim() || ''
+      const arabicForms = new Set([
+        String(parsedNum),
+        String(parsedNum).padStart(2, '0'),
+        String(parsedNum).padStart(3, '0'),
+        String(parsedNum).padStart(4, '0')
+      ])
+      const cnForm = arabicToChineseNum(parsedNum)
+
+      if (hasPrefixOrSuffix) {
+        const effPrefix = prefix || '第'
+        const effSuffix = suffix || '章'
+        for (const af of arabicForms) {
+          addWithChinese(`${effPrefix}${af}${effSuffix}`)
+          addWithChinese(`${effPrefix} ${af} ${effSuffix}`)
+        }
+        if (cnForm) {
+          addWithChinese(`${effPrefix}${cnForm}${effSuffix}`)
+        }
+      } else {
+        // 用户仅输入数字（如 "005"），补充常见章号形式，避免扩散成裸数字 "5" 污染正文搜索
+        for (const af of arabicForms) {
+          addWithChinese(`第${af}章`)
+        }
+        if (cnForm) addWithChinese(`第${cnForm}章`)
+      }
+    }
+  }
+
+  return {
+    raw: trimmed,
+    targetChapterNum,
+    contentVariants: Array.from(contentSet)
+  }
+}
+
+function parseTocRange(title) {
+  if (!title) return null
+  const normalized = toDBC(title)
+  const m = normalized.match(/[【\[（\(]\s*(?:[^】\]）\)]*?\s+)?(\d+)\s*[－\-~～、至到]+\s*(\d+)\s*[】\]）\)]/) ||
+            normalized.match(/(?:第\s*)?(\d+)\s*[－\-~～、至到]+\s*(\d+)\s*(?:章|节|卷)?/)
+  if (!m) return null
+  const start = parseInt(m[1], 10)
+  const end = parseInt(m[2], 10)
+  if (Number.isNaN(start) || Number.isNaN(end) || start > end) return null
+  return { start, end }
+}
+
+function findBestMatchInParagraph(para, variants) {
+  if (!para) return null
+  const lower = para.toLowerCase()
+  for (const v of variants) {
+    if (!v) continue
+    const pos = lower.indexOf(v.toLowerCase())
+    if (pos !== -1) {
+      return { pos, matchText: para.slice(pos, pos + v.length), variant: v }
+    }
+  }
+  return null
+}
+
+function findTargetParagraphIndex(paragraphs, res) {
+  if (!Array.isArray(paragraphs) || paragraphs.length === 0) return 0
+  if (typeof res?.paraIndex === 'number' && res.paraIndex >= 0 && res.paraIndex < paragraphs.length) {
+    return res.paraIndex
+  }
+  if (res?.matchType === 'toc') return 0
+
+  // 1. 优先用去掉首尾省略号后的摘录片段精确匹配段落（可区分同章多次出现）
+  const rawExcerpt = (res?.excerpt || '').replace(/^\.{3}|^\u2026|\.{3}$|\u2026$/g, '').trim()
+  if (rawExcerpt.length >= 6) {
+    const compactExcerpt = rawExcerpt.replace(/\s+/g, '')
+    for (let i = 0; i < paragraphs.length; i++) {
+      if (paragraphs[i].includes(rawExcerpt) || paragraphs[i].replace(/\s+/g, '').includes(compactExcerpt)) {
+        return i
+      }
+    }
+  }
+
+  // 2. 回退到按关键词匹配全部候选段落，结合 charOffset 近似比例选择最近一段
+  const terms = [res?.matchText, res?.matchedKeyword, res?.keyword].filter(Boolean)
+  const candidates = []
+  let runningOffset = 0
+  const totalChars = paragraphs.reduce((acc, p) => acc + p.length + 1, 0) || 1
+  for (let i = 0; i < paragraphs.length; i++) {
+    const p = paragraphs[i]
+    const lowerP = p.toLowerCase()
+    if (terms.some(t => lowerP.includes(t.toLowerCase()))) {
+      candidates.push({ index: i, approxOffset: runningOffset })
+    }
+    runningOffset += p.length + 1
+  }
+
+  if (candidates.length === 1) return candidates[0].index
+  if (candidates.length > 1) {
+    if (typeof res?.charOffset === 'number' && res.charOffset >= 0) {
+      let best = candidates[0]
+      let bestDist = Infinity
+      for (const c of candidates) {
+        const dist = Math.abs(c.approxOffset - Math.min(res.charOffset, totalChars))
+        if (dist < bestDist) {
+          bestDist = dist
+          best = c
+        }
+      }
+      return best.index
+    }
+    return candidates[0].index
+  }
+
+  return 0
 }
 
 // 全角转半角工具函数
@@ -291,6 +528,10 @@ export function OnlineNovelReader({
   const measureContainerRef = useRef(null)
   const isSwitchingChapterRef = useRef(false)
   const pendingPageRef = useRef(null)
+  const pendingSearchJumpRef = useRef(null)
+  const searchHighlightTimerRef = useRef(null)
+  const [activeSearchHighlight, setActiveSearchHighlight] = useState(null)
+  const latestSearchContextRef = useRef({})
 
   // 确认用户主动进行了翻章/选章操作，正式解除换源保护并将最新章节保存为阅读进度
   const confirmUserChapterAction = useCallback((targetIndex = null) => {
@@ -749,6 +990,281 @@ export function OnlineNovelReader({
 
     return cleanLines
   }, [chapterContent, settings?.chineseConversion])
+
+  latestSearchContextRef.current = {
+    book,
+    chapters,
+    currentChapterIndex,
+    paragraphs,
+    loading,
+    settings,
+    isVerticalMode,
+    loadChapter,
+    reportProgress
+  }
+
+  // 切书时清理上一本书未完成的搜索跳转与高亮状态
+  useEffect(() => {
+    pendingSearchJumpRef.current = null
+    setActiveSearchHighlight(null)
+  }, [book?.id])
+
+  // 卸载时清理搜索高亮定时器
+  useEffect(() => {
+    return () => {
+      if (searchHighlightTimerRef.current) {
+        clearTimeout(searchHighlightTimerRef.current)
+      }
+    }
+  }, [])
+
+  const triggerSearchHighlight = useCallback((chapterIndex, paraIndex, matchText) => {
+    if (searchHighlightTimerRef.current) {
+      clearTimeout(searchHighlightTimerRef.current)
+    }
+    if (!matchText) {
+      setActiveSearchHighlight(null)
+      return
+    }
+    setActiveSearchHighlight({ chapterIndex, paraIndex, matchText })
+    searchHighlightTimerRef.current = setTimeout(() => {
+      setActiveSearchHighlight(null)
+    }, 4000)
+  }, [])
+
+  // 在当前章节内定位到指定搜索结果（支持垂直滚动、左右翻页和左右滚动全模式）
+  const executeJumpInCurrentChapter = useCallback((res) => {
+    const ctx = latestSearchContextRef.current
+    const curParas = ctx.paragraphs || []
+    const curIdx = ctx.currentChapterIndex
+    const targetPIdx = findTargetParagraphIndex(curParas, res)
+    const highlightTerm = res?.matchText || res?.matchedKeyword || res?.keyword || ''
+
+    if (ctx.isVerticalMode) {
+      const containerEl = contentContainerRef.current
+      const targetEl = containerEl?.querySelector(`[data-para-idx="${targetPIdx}"]`)
+      if (targetEl) {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      } else if (containerEl) {
+        containerEl.scrollTop = 0
+      }
+    } else {
+      const containerEl = contentContainerRef.current
+      const measureEl = measureContainerRef.current
+      if (containerEl && measureEl) {
+        const pageW = Math.max(300, containerEl.clientWidth || 860)
+        const totalNow = Math.max(1, Math.ceil((measureEl.scrollWidth - 12) / pageW))
+        const measureRect = measureEl.getBoundingClientRect()
+        const paraEl = measureEl.querySelector(`[data-measure-para-idx="${targetPIdx}"]`)
+        let targetPage = 0
+
+        if (paraEl) {
+          let targetLeft = paraEl.getBoundingClientRect().left
+          // 若段落内包含精确匹配文本且可能跨越多个分列，进一步测量命中词的文本矩形定位所在页
+          if (highlightTerm && paraEl.firstChild?.nodeType === Node.TEXT_NODE) {
+            const textVal = paraEl.firstChild.nodeValue || ''
+            const pos = textVal.toLowerCase().indexOf(highlightTerm.toLowerCase())
+            if (pos !== -1) {
+              try {
+                const range = document.createRange()
+                range.setStart(paraEl.firstChild, pos)
+                range.setEnd(paraEl.firstChild, Math.min(textVal.length, pos + highlightTerm.length))
+                const rect = range.getBoundingClientRect()
+                if (rect.width > 0 || rect.height > 0) {
+                  targetLeft = rect.left
+                }
+              } catch (_) {}
+            }
+          }
+          const relLeft = targetLeft - measureRect.left
+          targetPage = Math.min(totalNow - 1, Math.max(0, Math.floor((relLeft + 4) / pageW)))
+        }
+
+        pendingPageRef.current = targetPage
+        setTotalPages(totalNow)
+        setPageIndex(targetPage)
+        ctx.reportProgress?.(targetPage, totalNow)
+      }
+    }
+
+    if (res?.matchType !== 'toc' && highlightTerm) {
+      triggerSearchHighlight(curIdx, targetPIdx, highlightTerm)
+    } else {
+      triggerSearchHighlight(curIdx, 0, '')
+    }
+  }, [triggerSearchHighlight])
+
+  // 跨章跳转完成加载且段落排版稳定后，自动执行章内偏移量定位
+  useEffect(() => {
+    const pending = pendingSearchJumpRef.current
+    if (!pending || loading) return
+    if (pending.chapterIndex !== currentChapterIndex) return
+
+    const timer = setTimeout(() => {
+      if (pendingSearchJumpRef.current?.chapterIndex === currentChapterIndex) {
+        const targetRes = pendingSearchJumpRef.current.res
+        pendingSearchJumpRef.current = null
+        executeJumpInCurrentChapter(targetRes)
+      }
+    }, 90)
+    return () => clearTimeout(timer)
+  }, [loading, chapterContent, paragraphs, currentChapterIndex, settings.layoutMode, settings.fontSize, settings.lineHeight, settings.fontFamily, executeJumpInCurrentChapter])
+
+  // 注册在线阅读器书内全书搜索能力（目录标题 + 当前章内存正文 + 本地离线缓存章节）
+  useEffect(() => {
+    if (!registerSearchProvider) return
+    registerSearchProvider({
+      search: async (keyword) => {
+        const ctx = latestSearchContextRef.current
+        const curBook = ctx.book
+        const chapList = ctx.chapters || []
+        const curIdx = ctx.currentChapterIndex
+        const curParas = ctx.paragraphs || []
+        const curSettings = ctx.settings || {}
+        const trimmed = (keyword || '').trim()
+        if (!trimmed) return []
+
+        const { targetChapterNum, contentVariants } = buildOnlineSearchVariants(trimmed)
+        const isBbs = isBbsBookSource(curBook)
+        const formatTitle = (idx, fallback = '') => {
+          const raw = chapList[idx]?.title || fallback || `第 ${idx + 1} 章`
+          return cleanDisplayChapterTitle(convertChinese(raw, curSettings.chineseConversion), curBook?.title, isBbs) || raw
+        }
+
+        // 1. 检索目录标题（含原始标题、清洗后展示标题、繁简变体及BBS区间标题如 【1-5】）
+        const tocResults = []
+        const tocMatchedChapters = new Set()
+        for (let i = 0; i < chapList.length; i++) {
+          const rawTitle = chapList[i]?.title || ''
+          const displayTitle = formatTitle(i)
+          const titleCandidates = [
+            rawTitle,
+            displayTitle,
+            toSimplified(rawTitle),
+            toTraditional(rawTitle)
+          ]
+          let hit = false
+          let hitTerm = trimmed
+          for (const tc of titleCandidates) {
+            const matched = findBestMatchInParagraph(tc, contentVariants)
+            if (matched) {
+              hit = true
+              hitTerm = matched.matchText
+              break
+            }
+          }
+
+          let isRangeMatch = false
+          if (!hit && targetChapterNum !== null) {
+            const range = parseTocRange(rawTitle) || parseTocRange(displayTitle)
+            if (range && targetChapterNum >= range.start && targetChapterNum <= range.end) {
+              hit = true
+              isRangeMatch = true
+              hitTerm = displayTitle
+            }
+          }
+
+          if (hit) {
+            tocMatchedChapters.add(i)
+            tocResults.push({
+              chapterIndex: i,
+              chapterTitle: displayTitle,
+              matchType: 'toc',
+              isRangeMatch,
+              paraIndex: 0,
+              keyword: trimmed,
+              matchText: hitTerm,
+              matchedKeyword: hitTerm,
+              excerpt: isRangeMatch
+                ? `目录区间匹配：${displayTitle}（包含第 ${targetChapterNum} 章）`
+                : `目录标题：${displayTitle}`
+            })
+          }
+        }
+
+        // 2. 检索当前已在内存渲染的章节正文
+        const currentChapterResults = []
+        let runningOffset = 0
+        for (let pIdx = 0; pIdx < curParas.length; pIdx++) {
+          const pText = curParas[pIdx] || ''
+          const matched = findBestMatchInParagraph(pText, contentVariants)
+          if (matched) {
+            const start = Math.max(0, matched.pos - 20)
+            const end = Math.min(pText.length, matched.pos + matched.matchText.length + 32)
+            const excerpt = (start > 0 ? '...' : '') + pText.slice(start, end) + (end < pText.length ? '...' : '')
+            currentChapterResults.push({
+              chapterIndex: curIdx,
+              chapterTitle: formatTitle(curIdx),
+              matchType: 'content',
+              paraIndex: pIdx,
+              charOffset: runningOffset + matched.pos,
+              keyword: trimmed,
+              matchText: matched.matchText,
+              matchedKeyword: matched.matchText,
+              excerpt
+            })
+            if (currentChapterResults.length >= 15) break
+          }
+          runningOffset += pText.length + 1
+        }
+
+        // 3. 调用主进程检索全部本地离线缓存章节（绝不发起网络请求）
+        let offlineContentResults = []
+        if (curBook?.id && window.api?.novelSearchOfflineCache) {
+          try {
+            const res = await window.api.novelSearchOfflineCache(curBook.id, trimmed, {
+              maxResults: 200,
+              includeToc: false
+            })
+            if (res?.success && Array.isArray(res.results)) {
+              offlineContentResults = res.results
+                .filter((item) => {
+                  if (item.matchType === 'toc' && tocMatchedChapters.has(item.chapterIndex)) return false
+                  if (item.chapterIndex === curIdx && curParas.length > 0 && item.matchType !== 'toc') return false
+                  return true
+                })
+                .map((item) => ({
+                  ...item,
+                  chapterTitle: formatTitle(item.chapterIndex, item.chapterTitle),
+                  keyword: trimmed,
+                  matchedKeyword: item.matchText || item.matchedKeyword || trimmed
+                }))
+            }
+          } catch (err) {
+            console.error('离线缓存书内搜索异常:', err)
+          }
+        }
+
+        // 4. 合并排序并截断（某章已有正文精确匹配时，剔除仅由区间推测生成的目录兜底条目）
+        const contentHitChapters = new Set(
+          [...currentChapterResults, ...offlineContentResults].map(item => item.chapterIndex)
+        )
+        const filteredTocResults = tocResults.filter(
+          item => !(item.isRangeMatch && contentHitChapters.has(item.chapterIndex))
+        )
+        const combined = [...filteredTocResults, ...currentChapterResults, ...offlineContentResults]
+        combined.sort((a, b) => {
+          if (a.chapterIndex !== b.chapterIndex) return a.chapterIndex - b.chapterIndex
+          if (a.matchType !== b.matchType) return a.matchType === 'toc' ? -1 : 1
+          return (a.charOffset || a.paraIndex || 0) - (b.charOffset || b.paraIndex || 0)
+        })
+        return combined.slice(0, 250)
+      },
+      jumpTo: (res) => {
+        if (!res || typeof res.chapterIndex !== 'number') return
+        const ctx = latestSearchContextRef.current
+        if (res.chapterIndex !== ctx.currentChapterIndex) {
+          pendingSearchJumpRef.current = { chapterIndex: res.chapterIndex, res }
+          ctx.loadChapter?.(res.chapterIndex, ctx.chapters, false, false, true)
+        } else if (ctx.loading) {
+          pendingSearchJumpRef.current = { chapterIndex: res.chapterIndex, res }
+        } else {
+          pendingSearchJumpRef.current = null
+          executeJumpInCurrentChapter(res)
+        }
+      }
+    })
+  }, [registerSearchProvider, executeJumpInCurrentChapter])
 
 
 
@@ -1449,22 +1965,30 @@ export function OnlineNovelReader({
         )}
 
         {/* 正文段落渲染（完全对齐本地书籍排版） */}
-        {!loading && !errorMsg && paragraphs.map((para, pIdx) => (
-          <p
-            key={pIdx}
-            className="novel-p"
-            style={{
-              ...fontStyle,
-              margin: '0 0 1.2em 0',
-              textIndent: '2em',
-              textAlign: 'justify',
-              wordBreak: 'break-all',
-              minHeight: para.trim() === '' ? '1em' : 'auto'
-            }}
-          >
-            {renderParagraphWithHighlights(para, annotations, onAnnotationClick)}
-          </p>
-        ))}
+        {!loading && !errorMsg && paragraphs.map((para, pIdx) => {
+          const pSearchTerm = (
+            activeSearchHighlight &&
+            activeSearchHighlight.chapterIndex === currentChapterIndex &&
+            activeSearchHighlight.paraIndex === pIdx
+          ) ? activeSearchHighlight.matchText : ''
+          return (
+            <p
+              key={pIdx}
+              data-para-idx={pIdx}
+              className="novel-p"
+              style={{
+                ...fontStyle,
+                margin: '0 0 1.2em 0',
+                textIndent: '2em',
+                textAlign: 'justify',
+                wordBreak: 'break-all',
+                minHeight: para.trim() === '' ? '1em' : 'auto'
+              }}
+            >
+              {renderParagraphWithHighlights(para, annotations, onAnnotationClick, pSearchTerm)}
+            </p>
+          )
+        })}
 
         {/* 章节底部快捷翻章栏（仅在垂直滚动模式下显示，绝不混入多列左右排版中打乱列布局） */}
         {isVerticalMode && !loading && !errorMsg && (
@@ -1560,6 +2084,7 @@ export function OnlineNovelReader({
             {paragraphs.map((para, idx) => (
               <p
                 key={idx}
+                data-measure-para-idx={idx}
                 style={{
                   ...fontStyle,
                   margin: '0 0 1.2em 0',

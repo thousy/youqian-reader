@@ -345,6 +345,16 @@ export function ReaderView() {
     }
   }, [])
 
+  // 切换书籍或阅读器卸载时清理旧控制器引用，防止残留失效回调
+  useEffect(() => {
+    return () => {
+      searchProviderRef.current = null
+      jumpToRef.current = null
+      getPositionRef.current = null
+      getTtsBlocksRef.current = null
+    }
+  }, [currentBook?.id, currentBook?.format, currentBook?.novelUrl])
+
   // 加载书签、笔记和进度
   useEffect(() => {
     if (!currentBook || !currentBook.id) {

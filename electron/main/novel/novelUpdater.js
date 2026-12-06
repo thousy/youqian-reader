@@ -1,4 +1,5 @@
 import { existsSync, appendFileSync, statSync, readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync } from 'fs'
+import { readFile as readFileAsync } from 'fs/promises'
 import { join } from 'path'
 import { getPortableDataDir } from '../portablePath.js'
 import { getBookById, updateBook, getAllBooks, addBook } from '../database.js'
@@ -371,26 +372,7 @@ export async function getOrFetchChapterContent(bookId, chapterIndex, forceFetch 
     try {
       const data = JSON.parse(readFileSync(chapterFile, 'utf-8'))
       if (data && data.content && data.content.length > 10) {
-        let isCacheValid = true
-
-        // 强校验 1：URL 强一致性校验（核心防御）
-        // 若缓存中存在 url 且与当前目录该项的 url 不匹配，坚决判定为错位脏缓存
-        if (data.url && chapterMeta.url && data.url !== chapterMeta.url) {
-          isCacheValid = false
-        }
-        // 若旧缓存根本没有记录 url，且当前目录有 url，视为旧版本脏缓存重新拉取
-        if (!data.url && chapterMeta.url) {
-          isCacheValid = false
-        }
-
-        // 强校验 2：标题分卷范围一致性校验（全面支持各类括号）
-        if (isCacheValid && chapterMeta.title) {
-          const metaHasRange = /[【\[（\(][^0-9【\[（\(]*?\d+/.test(chapterMeta.title)
-          const cachedHasRange = /[【\[（\(][^0-9【\[（\(]*?\d+/.test(data.title || '')
-          if (metaHasRange && !cachedHasRange) {
-            isCacheValid = false
-          }
-        }
+        let isCacheValid = isCachedChapterDataValid(data, chapterMeta)
 
         if (isCacheValid) {
           const cleaned = applyReplaceRules(data.content, { bookTitle: book.title, sourceName: book.sourceName })
@@ -481,6 +463,360 @@ export async function preloadNextChapters(bookId, currentIndex, count = 5) {
 
     await Promise.all([worker(), worker()])
   }, 100)
+}
+
+/**
+ * 校验单章本地缓存数据与当前目录元数据是否一致（杜绝 URL 或分卷错位脏缓存）
+ */
+function isCachedChapterDataValid(data, chapterMeta) {
+  if (!data) return false
+  if (chapterMeta) {
+    if (data.url && chapterMeta.url && data.url !== chapterMeta.url) {
+      return false
+    }
+    if (!data.url && chapterMeta.url) {
+      return false
+    }
+    if (chapterMeta.title) {
+      const metaHasRange = /[【\[（\(][^0-9【\[（\(]*?\d+/.test(chapterMeta.title)
+      const cachedHasRange = /[【\[（\(][^0-9【\[（\(]*?\d+/.test(data.title || '')
+      if (metaHasRange && !cachedHasRange) {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+/**
+ * 阿拉伯数字转中文数字辅助（支持 0 ~ 99999）
+ */
+function arabicToChinese(num) {
+  if (!Number.isInteger(num) || num < 0 || num > 99999) return null
+  const digits = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九']
+  const units = ['', '十', '百', '千', '万']
+  if (num === 0) return '零'
+  const str = String(num)
+  let res = ''
+  let zeroFlag = false
+  for (let i = 0; i < str.length; i++) {
+    const d = parseInt(str[i], 10)
+    const pos = str.length - 1 - i
+    if (d === 0) {
+      zeroFlag = true
+    } else {
+      if (zeroFlag) {
+        res += '零'
+        zeroFlag = false
+      }
+      if (d === 1 && pos === 1 && str.length === 2) {
+        res += units[pos]
+      } else {
+        res += digits[d] + units[pos]
+      }
+    }
+  }
+  return res
+}
+
+/**
+ * 构建书内离线搜索变体（支持原词、简体化、以及 第005章 / 第5章 / 第五章 等等价章节号变体）
+ */
+function buildOfflineSearchQuery(rawKeyword) {
+  const simplified = toSimplified(rawKeyword)
+  const variantSet = new Set([rawKeyword, simplified])
+  let targetChapterNum = null
+
+  const chapterMatch = simplified.match(/第\s*([0-9零一二两三四五六七八九十百千]+)\s*([章节回卷])/)
+  if (chapterMatch) {
+    const num = chineseToArabic(chapterMatch[1])
+    if (num !== null && num > 0) {
+      targetChapterNum = num
+      const unit = chapterMatch[2]
+      const prefix = simplified.slice(0, chapterMatch.index)
+      const suffix = simplified.slice(chapterMatch.index + chapterMatch[0].length)
+      const trimmedSuffix = suffix.trimStart()
+      const cnNum = arabicToChinese(num)
+      const numForms = Array.from(new Set([
+        String(num),
+        String(num).padStart(2, '0'),
+        String(num).padStart(3, '0'),
+        String(num).padStart(4, '0'),
+        ...(cnNum ? [cnNum] : [])
+      ]))
+
+      for (const nf of numForms) {
+        variantSet.add(`${prefix}第${nf}${unit}${suffix}`)
+        variantSet.add(`${prefix}第 ${nf} ${unit}${suffix}`)
+        if (trimmedSuffix !== suffix) {
+          variantSet.add(`${prefix}第${nf}${unit}${trimmedSuffix}`)
+        }
+      }
+    }
+  } else if (/^\d{1,5}$/.test(simplified)) {
+    const num = parseInt(simplified, 10)
+    if (num > 0) targetChapterNum = num
+  }
+
+  const lowerVariants = Array.from(variantSet)
+    .map(v => v.trim().toLowerCase())
+    .filter(Boolean)
+
+  return { lowerVariants, targetChapterNum }
+}
+
+/**
+ * 在文本中扫描关键词变体命中并生成精确偏移摘要
+ */
+function findMatchesInText(text, lowerVariants, { chapterIndex, chapterTitle, matchType, maxHits }) {
+  if (!text || lowerVariants.length === 0) return []
+  const lowerText = text.toLowerCase()
+  const hits = []
+  let cursor = 0
+
+  while (cursor < lowerText.length && hits.length < maxHits) {
+    let bestPos = -1
+    let bestVarLen = 0
+
+    for (const v of lowerVariants) {
+      const idx = lowerText.indexOf(v, cursor)
+      if (idx !== -1 && (bestPos === -1 || idx < bestPos || (idx === bestPos && v.length > bestVarLen))) {
+        bestPos = idx
+        bestVarLen = v.length
+      }
+    }
+
+    if (bestPos === -1) break
+
+    const matchText = text.slice(bestPos, bestPos + bestVarLen)
+    const ctxStart = Math.max(0, bestPos - 28)
+    const ctxEnd = Math.min(text.length, bestPos + bestVarLen + 28)
+    const rawBefore = text.slice(ctxStart, bestPos).replace(/\s*\r?\n\s*/g, ' ')
+    const rawMatch = matchText.replace(/\s*\r?\n\s*/g, ' ')
+    const rawAfter = text.slice(bestPos + bestVarLen, ctxEnd).replace(/\s*\r?\n\s*/g, ' ')
+    const prefixEllipsis = ctxStart > 0 ? '...' : ''
+    const suffixEllipsis = ctxEnd < text.length ? '...' : ''
+
+    hits.push({
+      chapterIndex,
+      chapterTitle,
+      matchType,
+      charOffset: bestPos,
+      matchText,
+      matchedKeyword: matchText,
+      excerpt: prefixEllipsis + rawBefore + rawMatch + rawAfter + suffixEllipsis,
+      snippetMatchStart: prefixEllipsis.length + rawBefore.length
+    })
+
+    cursor = bestPos + Math.max(1, bestVarLen)
+  }
+
+  return hits
+}
+
+/**
+ * 仅从本地离线缓存检索在线小说（不发起任何网络请求）
+ */
+export async function searchBookOfflineCache(bookId, keyword, options = {}) {
+  const rawKeyword = String(keyword ?? '').trim()
+  if (!bookId) {
+    return { success: false, error: '缺少书籍 ID', results: [], scannedChapters: 0, totalChapters: 0, truncated: false }
+  }
+  if (!rawKeyword) {
+    return { success: true, results: [], scannedChapters: 0, totalChapters: 0, truncated: false }
+  }
+
+  const book = getBookById(bookId)
+  if (!book) {
+    return { success: false, error: '未找到书籍', results: [], scannedChapters: 0, totalChapters: 0, truncated: false }
+  }
+
+  const maxResults = Math.max(1, Math.min(500, Number(options.maxResults) || 200))
+  const maxPerChapter = Math.max(1, Number(options.maxPerChapter) || 15)
+  const includeToc = options.includeToc !== false
+
+  const cacheDir = join(getPortableDataDir(), 'novel_cache', String(bookId).replace(/[^a-zA-Z0-9_-]/g, '_'))
+  if (!existsSync(cacheDir)) {
+    return {
+      success: true,
+      results: [],
+      scannedChapters: 0,
+      totalChapters: book.totalChapters || 0,
+      truncated: false
+    }
+  }
+
+  // 1. 仅读取本地目录索引（不触发远端刷新）
+  let chapters = []
+  const indexFile = join(cacheDir, 'chapters_index.json')
+  if (existsSync(indexFile)) {
+    try {
+      const rawIdx = JSON.parse(await readFileAsync(indexFile, 'utf-8'))
+      chapters = normalizeChapterList(rawIdx)
+    } catch (_) {}
+  }
+
+  const chapterMetaMap = new Map()
+  chapters.forEach((ch, idx) => {
+    const chIdx = typeof ch?.index === 'number' ? ch.index : idx
+    chapterMetaMap.set(chIdx, ch)
+  })
+
+  const { lowerVariants, targetChapterNum } = buildOfflineSearchQuery(rawKeyword)
+  const results = []
+  let truncated = false
+
+  // 2. 检索本地目录标题（含章节号与BBS区间匹配，如 【1-5】 对第5章的匹配）
+  if (includeToc && chapters.length > 0) {
+    for (let i = 0; i < chapters.length; i++) {
+      if (results.length >= maxResults) {
+        truncated = true
+        break
+      }
+      const ch = chapters[i]
+      const chIdx = typeof ch?.index === 'number' ? ch.index : i
+      const title = String(ch?.title || '')
+      if (!title) continue
+
+      let tocHits = findMatchesInText(title, lowerVariants, {
+        chapterIndex: chIdx,
+        chapterTitle: title,
+        matchType: 'toc',
+        maxHits: 1
+      })
+
+      if (tocHits.length === 0) {
+        const simplifiedTitle = toSimplified(title)
+        if (simplifiedTitle !== title) {
+          tocHits = findMatchesInText(simplifiedTitle, lowerVariants, {
+            chapterIndex: chIdx,
+            chapterTitle: title,
+            matchType: 'toc',
+            maxHits: 1
+          })
+        }
+      }
+
+      if (tocHits.length === 0 && targetChapterNum !== null) {
+        const rangeMatch = title.match(/[【\[（\(]?\s*(\d+)\s*[-－~～—至到]\s*(\d+)\s*[】\]）\)]?/)
+        if (rangeMatch) {
+          const start = parseInt(rangeMatch[1], 10)
+          const end = parseInt(rangeMatch[2], 10)
+          if (start <= end && (end - start) <= 1000 && targetChapterNum >= start && targetChapterNum <= end) {
+            tocHits.push({
+              chapterIndex: chIdx,
+              chapterTitle: title,
+              matchType: 'toc',
+              charOffset: rangeMatch.index,
+              matchText: rangeMatch[0],
+              matchedKeyword: rangeMatch[0],
+              excerpt: title,
+              snippetMatchStart: rangeMatch.index
+            })
+          }
+        } else if (extractChapterNumber(title) === targetChapterNum) {
+          tocHits.push({
+            chapterIndex: chIdx,
+            chapterTitle: title,
+            matchType: 'toc',
+            charOffset: 0,
+            matchText: title,
+            matchedKeyword: title,
+            excerpt: title,
+            snippetMatchStart: 0
+          })
+        }
+      }
+
+      for (const hit of tocHits) {
+        if (results.length >= maxResults) {
+          truncated = true
+          break
+        }
+        results.push(hit)
+      }
+    }
+  }
+
+  // 3. 扫描本地 ch_*.json 缓存正文（按章节索引升序，每批 8 个并发异步读取）
+  let cachedFiles = []
+  try {
+    const files = readdirSync(cacheDir)
+    for (const file of files) {
+      const m = file.match(/^ch_(\d+)\.json$/)
+      if (m) {
+        cachedFiles.push({ idx: parseInt(m[1], 10), file })
+      }
+    }
+    cachedFiles.sort((a, b) => a.idx - b.idx)
+  } catch (_) {}
+
+  const scannedChapters = cachedFiles.length
+  const totalChapters = Math.max(chapters.length, book.totalChapters || 0, scannedChapters)
+  const BATCH_SIZE = 8
+
+  for (let i = 0; i < cachedFiles.length; i += BATCH_SIZE) {
+    if (results.length >= maxResults) {
+      truncated = true
+      break
+    }
+
+    const batch = cachedFiles.slice(i, i + BATCH_SIZE)
+    const batchHitsList = await Promise.all(batch.map(async ({ idx, file }) => {
+      const chapterMeta = chapterMetaMap.get(idx) || null
+      const memoryCacheKey = `${bookId}_ch_${idx}_${book.novelSourceId || ''}`
+      let content = ''
+      let chapterTitle = chapterMeta?.title || `第 ${idx + 1} 章`
+
+      // 优先复用高速内存缓存
+      if (recentChapterContentMemoryCache.has(memoryCacheKey)) {
+        const memItem = recentChapterContentMemoryCache.get(memoryCacheKey)
+        if (memItem && memItem.content && (!chapterMeta?.url || memItem.url === chapterMeta.url)) {
+          content = memItem.content
+          chapterTitle = memItem.title || chapterTitle
+        }
+      }
+
+      if (!content) {
+        try {
+          const data = JSON.parse(await readFileAsync(join(cacheDir, file), 'utf-8'))
+          if (!data || !data.content || data.content.length <= 10) return []
+          if (!isCachedChapterDataValid(data, chapterMeta)) return []
+          content = applyReplaceRules(data.content, { bookTitle: book.title, sourceName: book.sourceName })
+          chapterTitle = data.title || chapterTitle
+        } catch (_) {
+          return []
+        }
+      }
+
+      if (!content) return []
+      return findMatchesInText(content, lowerVariants, {
+        chapterIndex: idx,
+        chapterTitle,
+        matchType: 'content',
+        maxHits: maxPerChapter
+      })
+    }))
+
+    for (const hits of batchHitsList) {
+      for (const hit of hits) {
+        if (results.length >= maxResults) {
+          truncated = true
+          break
+        }
+        results.push(hit)
+      }
+      if (truncated) break
+    }
+  }
+
+  return {
+    success: true,
+    results,
+    scannedChapters,
+    totalChapters,
+    truncated
+  }
 }
 
 /**
