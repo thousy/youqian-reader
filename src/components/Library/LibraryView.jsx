@@ -4,8 +4,6 @@ import logoIcon from '../../logo.png'
 import { BookCard } from './BookCard'
 import { BookListItem } from './BookListItem'
 import { BookInfoModal } from '../UI/BookInfoModal'
-import { SettingsPanel } from '../Reader/SettingsPanel'
-import { GlobalSettingsModal } from '../UI/GlobalSettingsModal'
 import { CategoryPopover } from './CategoryPopover'
 
 export function LibraryView({ onImport }) {
@@ -14,13 +12,11 @@ export function LibraryView({ onImport }) {
     setSearchQuery, setFilterFormat, setViewMode, isLoading, openBook,
     removeBook: removeFromStore, setBooks, showToast, showConfirm,
     setCategories, selectedCategoryId, categories, setCurrentView,
-    setNovelSearchKeyword
+    setNovelSearchKeyword, setShowGlobalSettings, setShowReaderSettings
   } = useStore()
 
   const [showSettingsMenu, setShowSettingsMenu] = useState(false)
   const [infoBook, setInfoBook] = useState(null)
-  const [showGlobalSettings, setShowGlobalSettings] = useState(false)
-  const [showReaderSettings, setShowReaderSettings] = useState(false)
   const [appVersion, setAppVersion] = useState('2.1.3')
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false)
   const settingsMenuRef = useRef(null)
@@ -718,49 +714,6 @@ export function LibraryView({ onImport }) {
         onCreateCategory={handleBatchCreateCategory}
         onClose={() => setBatchCatPopoverOpen(false)}
         title={`批量移至分类 (${selectedBookIds.length}本)`}
-      />
-      
-      {/* 书库阅读设置模态弹窗 */}
-      {showReaderSettings && (
-        <div
-          className="modal-overlay"
-          onClick={(e) => {
-            if (window._isFileDialogActive || (window._lastImportTime && Date.now() - window._lastImportTime < 1500)) return
-            if (document.querySelector('.confirm-modal-overlay')) return
-            if (e.target === e.currentTarget) {
-              setShowReaderSettings(false)
-            }
-          }}
-          style={{
-            position: 'fixed',
-            inset: 0,
-            backgroundColor: 'rgba(6, 6, 10, 0.65)',
-            backdropFilter: 'blur(16px)',
-            WebkitBackdropFilter: 'blur(16px)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 2000,
-            animation: 'fadeIn 0.2s ease-out'
-          }}
-        >
-          <div onClick={e => e.stopPropagation()}>
-            <SettingsPanel
-              onClose={() => setShowReaderSettings(false)}
-              isModal={true}
-              onOpenGlobalSettings={() => {
-                setShowReaderSettings(false)
-                setShowGlobalSettings(true)
-              }}
-            />
-          </div>
-        </div>
-      )}
-
-      {/* 全新高颜值现代化全局设置中心 */}
-      <GlobalSettingsModal
-        isOpen={showGlobalSettings}
-        onClose={() => setShowGlobalSettings(false)}
       />
     </div>
   )

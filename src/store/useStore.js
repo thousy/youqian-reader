@@ -29,6 +29,8 @@ export const useStore = create((set, get) => ({
   showSearch: false,
   showTts: false,
   showSettings: false,
+  showGlobalSettings: false,
+  showReaderSettings: false,
 
   // ===== 阅读设置 =====
   settings: {
@@ -235,6 +237,8 @@ export const useStore = create((set, get) => ({
   setShowSearch: (v) => set({ showSearch: v }),
   setShowTts: (v) => set({ showTts: v }),
   setShowSettings: (v) => set({ showSettings: v }),
+  setShowGlobalSettings: (v) => set({ showGlobalSettings: v }),
+  setShowReaderSettings: (v) => set({ showReaderSettings: v }),
 
   updateSettings: (s) => {
     set(prev => ({ settings: { ...prev.settings, ...s } }))

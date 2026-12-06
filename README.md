@@ -1,10 +1,16 @@
-# YouQian书籍阅读器 📚 (V2.2.33)
+# YouQian书籍阅读器 📚 (V2.2.34)
 
-[![Version](https://img.shields.io/badge/version-2.2.33-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-2.2.34-blue.svg)](package.json)
 [![Platform](https://img.shields.io/badge/platform-Windows-lightgrey.svg)](package.json)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](package.json)
 
 **YouQian书籍阅读器 (YouQian Reader)** 是一款专为极致阅读体验打造的跨时代桌面电子书阅读器。它完美支持 **EPUB, MOBI, AZW3, PDF, TXT** 等主流格式，配备如实体纸质书般优雅的双栏流式排版，拥有毫秒级瞬开响应与极速翻页交互。
+
+---
+
+## 🚀 V2.2.34 侧边栏新增全局设置与阅读偏好设置快捷入口 (Release Notes)
+* **侧边栏直达设置入口**：在左侧导航栏「书源管理」下方新增「全局设置」与「阅读偏好设置」两个快捷按钮；
+* **跨页面全局弹窗统一挂载**：将全局设置中心与阅读排版偏好模态弹窗提升至主布局统一管理，无论当前处于书库、在线找书、下载管理还是书源管理页面，点击侧边栏均可一键直达。
 
 ---
 

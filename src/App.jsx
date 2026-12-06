@@ -11,10 +11,12 @@ import { Toast } from './components/UI/Toast'
 import { ConfirmModal } from './components/UI/ConfirmModal'
 import { DropOverlay } from './components/UI/DropOverlay'
 import { ErrorBoundary } from './components/UI/ErrorBoundary'
+import { GlobalSettingsModal } from './components/UI/GlobalSettingsModal'
+import { SettingsPanel } from './components/Reader/SettingsPanel'
 import { initCustomFonts } from './utils/fontLoader'
 
 export default function App() {
-  const { currentView, currentBook, toast, confirm, setBooks, openBook, showToast, settings, updateSettings, setCategories, showConfirm } = useStore()
+  const { currentView, currentBook, toast, confirm, setBooks, openBook, showToast, settings, updateSettings, setCategories, showConfirm, showGlobalSettings, setShowGlobalSettings, showReaderSettings, setShowReaderSettings } = useStore()
   const [dragging, setDragging] = useState(false)
   const [isDataReady, setIsDataReady] = useState(false)
 
@@ -261,6 +263,45 @@ export default function App() {
       {toast && <Toast {...toast} />}
       {confirm && <ConfirmModal {...confirm} />}
       {dragging && <DropOverlay />}
+      <GlobalSettingsModal
+        isOpen={showGlobalSettings}
+        onClose={() => setShowGlobalSettings(false)}
+      />
+      {showReaderSettings && (
+        <div
+          className="modal-overlay"
+          onClick={(e) => {
+            if (window._isFileDialogActive || (window._lastImportTime && Date.now() - window._lastImportTime < 1500)) return
+            if (document.querySelector('.confirm-modal-overlay')) return
+            if (e.target === e.currentTarget) {
+              setShowReaderSettings(false)
+            }
+          }}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            backgroundColor: 'rgba(6, 6, 10, 0.65)',
+            backdropFilter: 'blur(16px)',
+            WebkitBackdropFilter: 'blur(16px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 2000,
+            animation: 'fadeIn 0.2s ease-out'
+          }}
+        >
+          <div onClick={e => e.stopPropagation()}>
+            <SettingsPanel
+              onClose={() => setShowReaderSettings(false)}
+              isModal={true}
+              onOpenGlobalSettings={() => {
+                setShowReaderSettings(false)
+                setShowGlobalSettings(true)
+              }}
+            />
+          </div>
+        </div>
+      )}
     </div>
   )
 }
