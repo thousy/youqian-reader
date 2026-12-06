@@ -1,10 +1,17 @@
-# YouQian书籍阅读器 📚 (V2.2.37)
+# YouQian书籍阅读器 📚 (V2.2.38)
 
-[![Version](https://img.shields.io/badge/version-2.2.37-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-2.2.38-blue.svg)](package.json)
 [![Platform](https://img.shields.io/badge/platform-Windows-lightgrey.svg)](package.json)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](package.json)
 
 **YouQian书籍阅读器 (YouQian Reader)** 是一款专为极致阅读体验打造的跨时代桌面电子书阅读器。它完美支持 **EPUB, MOBI, AZW3, PDF, TXT** 等主流格式，配备如实体纸质书般优雅的双栏流式排版，拥有毫秒级瞬开响应与极速翻页交互。
+
+---
+
+## 🚀 V2.2.38 单源全链路诊断与批量校验支持自定义测试书名 (Release Notes)
+* **单源全链路诊断弹窗内置「测试书名」输入框**：在单源测试/诊断结果页中直接提供「测试书名」输入栏与「带此书名测试」按钮（支持回车提交），默认自动预填书源自带的 `checkKeyWord`，面对冷门站点提示“仅首页连通（未匹配到测试书名）”时可当场输入已知书名精准复测。
+* **批量校验配置支持可选「自定义测试书名」**：在点击“一键检测/校验设置”弹窗时新增可选测试书名配置项，留空仍保持智能探测，填写后可统一以指定书名批量排查。
+* **自定义测试词优先级修正与单源测试状态实时同步**：修复后端默认优先使用规则内可能已失效 `checkKeyWord` 覆盖用户输入测试词的问题（开启 `preferUserKeyword` 时严格以用户输入优先）；单源测试完成（正常/仅连通/失效）后即时更新列表状态标签、实测耗时并持久化落盘。
 
 ---
 

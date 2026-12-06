@@ -56,6 +56,7 @@ export function SourceEditorView() {
   const [validateTargetConfig, setValidateTargetConfig] = useState(null) // { targetList, isOnlySelected }
   const [validateTimeout, setValidateTimeout] = useState('180') // 单个书源校验超时 (秒，默认180秒对齐阅读3.0)
   const [validateConcurrency, setValidateConcurrency] = useState(30) // 并发线程 (默认30线程极速探测)
+  const [validateKeyword, setValidateKeyword] = useState('') // 批量校验可选自定义测试书名
   const [validateItems, setValidateItems] = useState({
     search: true,
     explore: false,
@@ -425,14 +426,75 @@ export function SourceEditorView() {
 
   // 专门的书源测试诊断弹窗状态
   const [testSourceModal, setTestSourceModal] = useState(null) // { src, running, logs, result }
+  const [testModalKeyword, setTestModalKeyword] = useState('') // 单源诊断输入框中的测试书名
 
   // 运行全流程书源可用性诊断测试 (搜索 -> 目录 -> 正文)
-  const handleRunSourceTest = async (src) => {
+  const handleRunSourceTest = async (src, customKeyword = null) => {
     if (!src) return
+    const defaultCheckWord = String(
+      src.rule?.search?.checkKeyWord ||
+      src.rule?.rawLegadoRule?.ruleSearch?.checkKeyWord ||
+      src.rule?.checkKeyWord ||
+      ''
+    ).trim()
+    const effectiveKeyword = customKeyword === null
+      ? defaultCheckWord
+      : String(customKeyword).trim()
+    setTestModalKeyword(effectiveKeyword)
+
+    const syncSingleSourceStatus = (statusType, errorMsg = null, elapsedMs = 0) => {
+      if (statusType === 'valid') {
+        setInvalidIds(prev => {
+          if (!prev.has(src.id)) return prev
+          const next = new Set(prev)
+          next.delete(src.id)
+          return next
+        })
+        setConnectOnlyIds(prev => {
+          if (!prev.has(src.id)) return prev
+          const next = new Set(prev)
+          next.delete(src.id)
+          return next
+        })
+        setSourceErrors(prev => {
+          if (!(src.id in prev)) return prev
+          const next = { ...prev }
+          delete next[src.id]
+          return next
+        })
+        if (elapsedMs > 0) {
+          setSources(prev => prev.map(item => item.id === src.id ? { ...item, respondTime: elapsedMs } : item))
+        }
+      } else if (statusType === 'connect_only') {
+        setConnectOnlyIds(prev => new Set(prev).add(src.id))
+        setInvalidIds(prev => {
+          if (!prev.has(src.id)) return prev
+          const next = new Set(prev)
+          next.delete(src.id)
+          return next
+        })
+        setSourceErrors(prev => ({ ...prev, [src.id]: errorMsg || '仅首页连通，规则待核' }))
+      } else {
+        setInvalidIds(prev => new Set(prev).add(src.id))
+        setConnectOnlyIds(prev => {
+          if (!prev.has(src.id)) return prev
+          const next = new Set(prev)
+          next.delete(src.id)
+          return next
+        })
+        setSourceErrors(prev => ({ ...prev, [src.id]: errorMsg || '测试未通过' }))
+      }
+      window.api?.novelFlushSourceCheckStatus?.()
+    }
+
     const modalState = {
       src,
       running: true,
-      logs: [`[测试启动] 正在对书源《${src.name}》进行全链路诊断...`, `[域名基准] ${src.baseUrl || src.rule?.url || '原生接口'}`],
+      logs: [
+        `[测试启动] 正在对书源《${src.name}》进行全链路诊断...`,
+        `[域名基准] ${src.baseUrl || src.rule?.url || '原生接口'}`,
+        ...(effectiveKeyword ? [`[测试书名] ${effectiveKeyword}`] : [])
+      ],
       result: null
     }
     setTestSourceModal(modalState)
@@ -443,14 +505,23 @@ export function SourceEditorView() {
 
     const startTime = Date.now()
     try {
-      appendModalLog('🚀 阶段 1/3: 正在发起【智能搜书探测】(自动匹配书源最佳关键词)...')
-      const searchRes = await window.api.novelTestSingleSource(src.id, { keyword: '', timeoutSeconds: 60 })
+      appendModalLog(
+        effectiveKeyword
+          ? `🚀 阶段 1/3: 正在按指定书名《${effectiveKeyword}》发起搜书探测...`
+          : '🚀 阶段 1/3: 正在发起【智能搜书探测】(自动匹配书源最佳关键词)...'
+      )
+      const searchRes = await window.api.novelTestSingleSource(src.id, {
+        keyword: effectiveKeyword,
+        preferUserKeyword: Boolean(effectiveKeyword),
+        timeoutSeconds: 60
+      })
       const searchTime = Date.now() - startTime
 
       if (!searchRes || !searchRes.success || !Array.isArray(searchRes.results) || searchRes.results.length === 0) {
         if (searchRes?.connectOnly && (!Array.isArray(searchRes.results) || searchRes.results.length === 0)) {
           const msg = '仅首页连通（未匹配到测试书名），无法继续抓取目录样本，建议填入测试书名后再测'
           appendModalLog(`⚠️ [仅连通待核] ${msg} (${searchTime}ms)`)
+          syncSingleSourceStatus('connect_only', msg)
           setTestSourceModal(prev => prev ? ({
             ...prev,
             running: false,
@@ -458,8 +529,10 @@ export function SourceEditorView() {
           }) : null)
           return
         }
+        const failReason = searchRes?.error || '搜索无响应或超时'
         appendModalLog(`❌ [搜书失败] 未搜到任何结果或连接超时 (${searchTime}ms)`)
-        setTestSourceModal(prev => prev ? ({ ...prev, running: false, result: { success: false, reason: searchRes?.error || '搜索无响应或超时' } }) : null)
+        syncSingleSourceStatus('invalid', failReason)
+        setTestSourceModal(prev => prev ? ({ ...prev, running: false, result: { success: false, reason: failReason } }) : null)
         return
       }
 
@@ -475,6 +548,7 @@ export function SourceEditorView() {
 
       if (!chapRes || !chapRes.success || !Array.isArray(chapRes.chapters) || chapRes.chapters.length === 0) {
         appendModalLog(`❌ [目录失败] 无法提取章节目录 (${chapTime}ms): ${chapRes?.error || '目录为空'}`)
+        syncSingleSourceStatus('invalid', '章节目录解析失败')
         setTestSourceModal(prev => prev ? ({ ...prev, running: false, result: { success: false, reason: '章节目录解析失败' } }) : null)
         return
       }
@@ -493,6 +567,7 @@ export function SourceEditorView() {
         const totalTime = Date.now() - startTime
         appendModalLog(`✅ [正文成功] 耗时 ${contentTime}ms，成功抓取到 ${contentRes.content.length} 字正文！`)
         appendModalLog(`🎉 [诊断完毕] 该书源状态优秀，总响应时长 ${totalTime}ms！`)
+        syncSingleSourceStatus('valid', null, totalTime)
         setTestSourceModal(prev => prev ? ({
           ...prev,
           running: false,
@@ -500,10 +575,12 @@ export function SourceEditorView() {
         }) : null)
       } else {
         appendModalLog(`⚠️ [正文预警] 正文获取异常或文本为空: ${contentRes?.error || contentRes?.content || '内容为空'}`)
+        syncSingleSourceStatus('invalid', '正文容器解析为空')
         setTestSourceModal(prev => prev ? ({ ...prev, running: false, result: { success: false, reason: '正文容器解析为空' } }) : null)
       }
     } catch (e) {
       appendModalLog(`❌ [异常终止] 发生错误: ${e.message}`)
+      syncSingleSourceStatus('invalid', e.message)
       setTestSourceModal(prev => prev ? ({ ...prev, running: false, result: { success: false, reason: e.message } }) : null)
     }
   }
@@ -598,9 +675,11 @@ export function SourceEditorView() {
 
         let testRes = null
         let testErr = null
+        const customValidateKw = String(validateKeyword || '').trim()
         try {
           testRes = await window.api.novelTestSingleSource(src.id, {
-            keyword: '',
+            keyword: customValidateKw,
+            preferUserKeyword: Boolean(customValidateKw),
             timeoutSeconds: timeoutSec,
             checkItems: validateItems,
             runId: myRunId,
@@ -2250,6 +2329,53 @@ export function SourceEditorView() {
               )}
             </div>
 
+            {/* 测试书名输入栏（供仅连通待核书源或指定书名测试使用） */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <label style={{ fontSize: '12px', color: 'var(--text-secondary)', fontWeight: 600, whiteSpace: 'nowrap' }}>
+                测试书名:
+              </label>
+              <input
+                type="text"
+                value={testModalKeyword}
+                onChange={e => setTestModalKeyword(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' && !testSourceModal.running) {
+                    handleRunSourceTest(testSourceModal.src, testModalKeyword)
+                  }
+                }}
+                disabled={testSourceModal.running}
+                placeholder="输入已知书名或关键词（如 斗破苍穹 / 凡人修仙传，留空则自动探测）"
+                style={{
+                  flex: 1,
+                  padding: '7px 10px',
+                  borderRadius: '6px',
+                  border: '1px solid var(--border)',
+                  background: 'var(--bg-layer2)',
+                  color: 'var(--text-primary)',
+                  fontSize: '13px',
+                  outline: 'none'
+                }}
+              />
+              <button
+                onClick={() => handleRunSourceTest(testSourceModal.src, testModalKeyword)}
+                disabled={testSourceModal.running}
+                style={{
+                  padding: '7px 14px',
+                  borderRadius: '6px',
+                  background: 'var(--accent)',
+                  color: '#fff',
+                  border: 'none',
+                  cursor: testSourceModal.running ? 'not-allowed' : 'pointer',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  whiteSpace: 'nowrap',
+                  opacity: testSourceModal.running ? 0.6 : 1
+                }}
+              >
+                🔍 带此书名测试
+              </button>
+            </div>
+
             {/* 实时控制台日志输出 */}
             <div style={{
               flex: 1, minHeight: '260px', maxHeight: '340px', background: 'var(--bg-base)',
@@ -2271,7 +2397,7 @@ export function SourceEditorView() {
             {/* 底部按钮 */}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
               <button
-                onClick={() => handleRunSourceTest(testSourceModal.src)}
+                onClick={() => handleRunSourceTest(testSourceModal.src, testModalKeyword)}
                 disabled={testSourceModal.running}
                 style={{
                   padding: '8px 18px', borderRadius: '8px', background: 'var(--bg-layer2)', color: 'var(--text-primary)',
@@ -2397,6 +2523,29 @@ export function SourceEditorView() {
                   <span>30 (阅读3.0极速)</span>
                   <span>60 (极限并发)</span>
                 </div>
+              </div>
+
+              {/* 自定义测试书名 */}
+              <div>
+                <label style={{ display: 'block', fontSize: '13px', color: 'var(--text-primary)', fontWeight: 600, marginBottom: '6px' }}>
+                  自定义测试书名（可选）
+                </label>
+                <input
+                  type="text"
+                  value={validateKeyword}
+                  onChange={e => setValidateKeyword(e.target.value)}
+                  placeholder="留空则优先使用书源自带校验词或自动探测"
+                  style={{
+                    width: '100%',
+                    padding: '8px 12px',
+                    borderRadius: '6px',
+                    border: '1px solid var(--border)',
+                    background: 'var(--bg-layer2)',
+                    color: 'var(--text-primary)',
+                    fontSize: '14px',
+                    outline: 'none'
+                  }}
+                />
               </div>
 
               {/* 校验项目 */}

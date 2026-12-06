@@ -398,15 +398,18 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
   const timeoutSeconds = Math.max(3, Math.min(300, Number(options.timeoutSeconds) || 60))
   const checkItems = options.checkItems || { search: true, explore: false, detail: true, toc: true, content: true }
 
-  // 1. 智能提取搜书关键词：优先使用书源自带的 checkKeyWord，否则使用广谱轮询词
+  // 1. 智能提取搜书关键词：若用户主动传入测试书名则优先使用，其次使用书源自带 checkKeyWord，否则使用广谱轮询词
+  const userKeyword = String(options.keyword || '').trim()
   const configuredCheckWord = source.rule?.search?.checkKeyWord ||
                               source.rule?.rawLegadoRule?.ruleSearch?.checkKeyWord ||
                               source.rule?.checkKeyWord ||
-                              (options.keyword && options.keyword !== '修仙' && options.keyword !== '我的' ? options.keyword : null)
+                              (userKeyword && userKeyword !== '修仙' && userKeyword !== '我的' ? userKeyword : null)
 
-  const candidateKeywords = configuredCheckWord
-    ? [configuredCheckWord]
-    : [options.keyword || '我的', '我的', '系统', '我', '修仙']
+  const candidateKeywords = (options.preferUserKeyword && userKeyword)
+    ? [userKeyword]
+    : (configuredCheckWord
+        ? [configuredCheckWord]
+        : [userKeyword || '我的', '我的', '系统', '我', '修仙'])
 
   const resultDetails = {
     sourceId: source.id,
