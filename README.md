@@ -1,10 +1,15 @@
-# YouQian书籍阅读器 📚 (V2.2.34)
+# YouQian书籍阅读器 📚 (V2.2.35)
 
-[![Version](https://img.shields.io/badge/version-2.2.34-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-2.2.35-blue.svg)](package.json)
 [![Platform](https://img.shields.io/badge/platform-Windows-lightgrey.svg)](package.json)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](package.json)
 
 **YouQian书籍阅读器 (YouQian Reader)** 是一款专为极致阅读体验打造的跨时代桌面电子书阅读器。它完美支持 **EPUB, MOBI, AZW3, PDF, TXT** 等主流格式，配备如实体纸质书般优雅的双栏流式排版，拥有毫秒级瞬开响应与极速翻页交互。
+
+---
+
+## 🚀 V2.2.35 美化阅读排版偏好面板滚动条视觉体验 (Release Notes)
+* **消除原生方框粗滚动条**：移除 `.settings-panel` 中触发 Chromium 回退原生系统滚动条的 `scrollbar-width: thin` 冲突属性，替换为 `5px` 透明轨道 + 圆角淡紫半透明胶囊滑块，消除上下三角箭头并完整贴合弹窗圆角，整体视觉更轻盈统一。
 
 ---
 
