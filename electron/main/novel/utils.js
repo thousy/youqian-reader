@@ -40,17 +40,42 @@ export function sanitizeHeaders(rawHeaders = {}) {
   return safe
 }
 
+function createAbortError(message = '请求已中止') {
+  const err = new Error(message)
+  err.name = 'AbortError'
+  return err
+}
+
+function isAbortError(err, signal) {
+  return Boolean(signal?.aborted || err?.name === 'AbortError')
+}
+
 /**
  * 强容错 HTTP 请求核心方法
  */
 async function doFetch(url, options = {}, timeoutMs = 15000) {
+  const externalSignal = options.signal || null
+  if (externalSignal?.aborted) {
+    throw createAbortError()
+  }
+
   // 若目标 URL 需要走代理分流，直接交由支持 Agent 的 rawHttpsRequest 处理
   if (shouldUseProxy(url) || options.agent) {
     return await rawHttpsRequest(url, options, timeoutMs)
   }
 
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+
+  let onExternalAbort = null
+  if (externalSignal) {
+    onExternalAbort = () => controller.abort(externalSignal.reason)
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+  }
 
   try {
     let parsedUrl = new URL(url)
@@ -77,19 +102,29 @@ async function doFetch(url, options = {}, timeoutMs = 15000) {
     }
 
     const res = await fetch(url, fetchOptions)
-    clearTimeout(timer)
-
     const buf = Buffer.from(await res.arrayBuffer())
+    clearTimeout(timer)
     return {
       statusCode: res.status,
       buffer: buf
     }
   } catch (err) {
     clearTimeout(timer)
+    if (externalSignal?.aborted || (!timedOut && err?.name === 'AbortError')) {
+      throw createAbortError()
+    }
     try {
       return await rawHttpsRequest(url, options, timeoutMs)
     } catch (fallbackErr) {
+      if (isAbortError(fallbackErr, externalSignal)) {
+        throw createAbortError()
+      }
       throw fallbackErr
+    }
+  } finally {
+    clearTimeout(timer)
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener('abort', onExternalAbort)
     }
   }
 }
@@ -98,6 +133,9 @@ async function doFetch(url, options = {}, timeoutMs = 15000) {
  * Node 原生 https 请求作为第二重 Fallback (支持 Agent 代理)
  */
 function rawHttpsRequest(targetUrl, options = {}, timeoutMs = 15000, redirectCount = 0) {
+  if (options.signal?.aborted) {
+    return Promise.reject(createAbortError())
+  }
   if (redirectCount > 4) {
     return Promise.reject(new Error('重定向次数过多'))
   }
@@ -142,10 +180,27 @@ function rawHttpsRequest(targetUrl, options = {}, timeoutMs = 15000, redirectCou
       reqOptions.agent = proxyAgent
     }
 
+    const externalSignal = options.signal || null
     let timer = null
+    let settled = false
+    let onAbort = null
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+      if (externalSignal && onAbort) {
+        externalSignal.removeEventListener('abort', onAbort)
+        onAbort = null
+      }
+    }
+
     const req = client.request(reqOptions, (res) => {
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
-        if (timer) clearTimeout(timer)
+        cleanup()
+        if (settled) return
+        settled = true
         let nextUrl = res.headers.location
         if (!nextUrl.startsWith('http')) {
           nextUrl = new URL(nextUrl, targetUrl).toString()
@@ -156,27 +211,50 @@ function rawHttpsRequest(targetUrl, options = {}, timeoutMs = 15000, redirectCou
       const chunks = []
       res.on('data', chunk => chunks.push(chunk))
       res.on('end', () => {
-        if (timer) clearTimeout(timer)
+        if (settled) return
+        settled = true
+        cleanup()
         resolve({ statusCode: res.statusCode, buffer: Buffer.concat(chunks) })
       })
       res.on('error', err => {
-        if (timer) clearTimeout(timer)
+        if (settled) return
+        settled = true
+        cleanup()
         reject(err)
       })
     })
 
     req.on('error', err => {
-      if (timer) clearTimeout(timer)
-      reject(err)
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(externalSignal?.aborted ? createAbortError() : err)
     })
 
     req.on('timeout', () => {
+      if (settled) return
+      settled = true
+      cleanup()
       req.destroy()
-      if (timer) clearTimeout(timer)
       reject(new Error(`请求超时 (${timeoutMs}ms)`))
     })
 
+    if (externalSignal) {
+      onAbort = () => {
+        if (settled) return
+        settled = true
+        cleanup()
+        const abortErr = createAbortError()
+        req.destroy(abortErr)
+        reject(abortErr)
+      }
+      externalSignal.addEventListener('abort', onAbort, { once: true })
+    }
+
     timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      cleanup()
       req.destroy()
       reject(new Error(`请求超时 (${timeoutMs}ms)`))
     }, timeoutMs)
@@ -192,8 +270,12 @@ function rawHttpsRequest(targetUrl, options = {}, timeoutMs = 15000, redirectCou
  * 带重试与自动 GBK/UTF-8 解码的网络请求 (默认超时提升至 15000ms，失败自动重试)
  */
 export async function fetchWithRetry(url, options = {}, retries = 3, timeoutMs = 15000) {
+  const signal = options?.signal || null
   let lastErr = null
   for (let i = 0; i < retries; i++) {
+    if (signal?.aborted) {
+      throw createAbortError()
+    }
     try {
       const res = await doFetch(url, options, timeoutMs)
 
@@ -209,9 +291,12 @@ export async function fetchWithRetry(url, options = {}, retries = 3, timeoutMs =
       return buf.toString('utf-8')
 
     } catch (err) {
+      if (isAbortError(err, signal)) {
+        throw createAbortError()
+      }
       lastErr = err
       if (i === retries - 1) throw err
-      await sleep(400 * (i + 1))
+      await sleep(400 * (i + 1), signal)
     }
   }
   throw lastErr
@@ -297,8 +382,24 @@ export function toSimplified(str) {
   return str.split('').map(c => map[c] || c).join('')
 }
 
-export function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms))
+export function sleep(ms, signal = null) {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError())
+  }
+  return new Promise((resolve, reject) => {
+    let onAbort = null
+    const timer = setTimeout(() => {
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    if (signal) {
+      onAbort = () => {
+        clearTimeout(timer)
+        reject(createAbortError())
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+  })
 }
 
 /**

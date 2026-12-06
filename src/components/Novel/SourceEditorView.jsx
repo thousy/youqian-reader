@@ -7,7 +7,7 @@ export function SourceEditorView() {
     batchTesting, setBatchTesting,
     testConcurrency, setTestConcurrency,
     batchProgress, setBatchProgress,
-    stopBatchRef, stopBatchTest: handleStopBatchTest,
+    beginBatchTest, stopBatchTest: handleStopBatchTest, resetBatchTestState,
     selectedSourceIds: selectedIds, setSelectedSourceIds: setSelectedIds,
     invalidSourceIds: invalidIds, setInvalidSourceIds: setInvalidIds,
     sourceErrors, setSourceErrors, clearSourceErrors
@@ -193,6 +193,7 @@ export function SourceEditorView() {
       const res = await window.api?.novelImportSource?.()
       if (res?.canceled) return
       if (res?.success) {
+        resetBatchTestState()
         showToast(`成功导入 ${res.count || 1} 个书源！`, 'success')
         reloadSources()
       } else {
@@ -438,32 +439,40 @@ export function SourceEditorView() {
   const startExecuteBatchValidation = async () => {
     if (!validateTargetConfig || !validateTargetConfig.targetList) return
     const { targetList, isOnlySelected } = validateTargetConfig
-    setValidateModalOpen(false)
 
     const CONCURRENCY = Math.max(1, Math.min(50, Number(validateConcurrency) || 10))
     const timeoutSec = Math.max(3, Math.min(300, Number(validateTimeout) || 180))
 
-    setBatchTesting(true)
-    stopBatchRef.current = false
-    setBatchProgress({ current: 0, total: targetList.length, validCount: 0, invalidCount: 0, concurrency: CONCURRENCY })
+    const myRunId = beginBatchTest(targetList.length, CONCURRENCY)
+    if (!myRunId) {
+      setValidateModalOpen(false)
+      showToast('当前已有批量检测任务正在运行，请先中断或等待完成', 'warning')
+      return
+    }
+    setValidateModalOpen(false)
 
-    const nextSelected = new Set(selectedIds)
-    const nextInvalid = new Set(invalidIds)
-    const nextErrors = { ...sourceErrors }
+    const isCurrentRun = () => useStore.getState().activeBatchRunId === myRunId
+
+    const latestStore = useStore.getState()
+    const nextSelected = new Set(latestStore.selectedSourceIds)
+    const nextInvalid = new Set(latestStore.invalidSourceIds)
+    const nextErrors = { ...latestStore.sourceErrors }
 
     let currentDone = 0
     let validCnt = 0
     let invalidCnt = 0
+    let anyAborted = false
     let lastFlushTime = Date.now()
 
     // 🚀 实时同步状态到 UI，使用户在检测中和中断后都能瞬间看到失效书源被勾选！
     const flushUIState = (force = false) => {
+      if (!isCurrentRun()) return
       const now = Date.now()
       if (force || now - lastFlushTime > 120) {
         lastFlushTime = now
-        setSelectedIds(new Set(nextSelected))
-        setInvalidIds(new Set(nextInvalid))
-        setSourceErrors({ ...nextErrors })
+        setSelectedIds(new Set(nextSelected), myRunId)
+        setInvalidIds(new Set(nextInvalid), myRunId)
+        setSourceErrors({ ...nextErrors }, myRunId)
       }
     }
 
@@ -475,43 +484,61 @@ export function SourceEditorView() {
 
     async function runValidationWorker() {
       while (taskCursor < targetList.length) {
-        if (stopBatchRef.current) break
+        if (!isCurrentRun()) return
         const taskIdx = taskCursor++
         const src = targetList[taskIdx]
         if (!src) continue
 
+        let testRes = null
+        let testErr = null
         try {
-          const testRes = await window.api.novelTestSingleSource(src.id, {
+          testRes = await window.api.novelTestSingleSource(src.id, {
             keyword: '',
             timeoutSeconds: timeoutSec,
-            checkItems: validateItems
+            checkItems: validateItems,
+            runId: myRunId,
+            exactId: true
           })
-          if (testRes && testRes.success) {
-            validCnt++
-            // 若之前是失效状态，复测成功后自动解封恢复并清除错误记录！
-            nextInvalid.delete(src.id)
-            delete nextErrors[src.id]
-            if (isOnlySelected) {
-              nextSelected.delete(src.id)
-            }
-          } else {
-            // 校验不通过 ➔ 判定为失效，实时标记并自动勾选！
-            invalidCnt++
-            nextInvalid.add(src.id)
-            nextSelected.add(src.id)
-            nextErrors[src.id] = testRes?.error || (testRes?.failedStage ? `${testRes.failedStage}阶段请求失败` : '校验未通过 (连接超时或接口异常)')
-          }
         } catch (err) {
+          testErr = err
+        }
+
+        if (!isCurrentRun()) return
+        if (testRes?.aborted) {
+          anyAborted = true
+          return
+        }
+
+        let shouldForceFlush = false
+        if (!testErr && testRes && testRes.success) {
+          validCnt++
+          // 若之前是失效状态，复测成功后自动解封恢复并清除错误记录！
+          const hadInvalid = nextInvalid.delete(src.id)
+          const hadError = Object.prototype.hasOwnProperty.call(nextErrors, src.id)
+          if (hadError) delete nextErrors[src.id]
+          const hadSelected = isOnlySelected ? nextSelected.delete(src.id) : false
+          if (hadInvalid || hadError || hadSelected) {
+            shouldForceFlush = true
+          }
+        } else {
+          // 校验不通过 ➔ 判定为失效，实时标记并自动勾选！
           invalidCnt++
           nextInvalid.add(src.id)
           nextSelected.add(src.id)
-          nextErrors[src.id] = err.message || '网络连接超时或未知异常'
-        } finally {
-          currentDone++
-          setBatchProgress({ current: currentDone, total: targetList.length, validCount: validCnt, invalidCount: invalidCnt, concurrency: CONCURRENCY })
-          // 🚀 实时流式推送到界面，无须等待全部完成！
-          flushUIState(false)
+          nextErrors[src.id] = testErr
+            ? (testErr.message || '网络连接超时或未知异常')
+            : (testRes?.error || (testRes?.failedStage ? `${testRes.failedStage}阶段请求失败` : '校验未通过 (连接超时或接口异常)'))
+          shouldForceFlush = true
         }
+
+        if (!isCurrentRun()) return
+        currentDone++
+        setBatchProgress(
+          { current: currentDone, total: targetList.length, validCount: validCnt, invalidCount: invalidCnt, concurrency: CONCURRENCY },
+          myRunId
+        )
+        // 🚀 失效判定及状态恢复时即时强制同步，普通正常源按 120ms 节流推送
+        flushUIState(shouldForceFlush)
       }
     }
 
@@ -522,12 +549,15 @@ export function SourceEditorView() {
     }
     await Promise.all(workers)
 
-    // 强制做最终同步
+    // 仅当本轮任务仍是当前活跃代次时，才允许收尾与关闭 batchTesting
+    if (!isCurrentRun()) return
+
     flushUIState(true)
+    if (!isCurrentRun()) return
     setBatchTesting(false)
 
-    if (stopBatchRef.current) {
-      showToast(`已中断检测！已实时高亮勾选已检测出的 ${invalidCnt} 个失效书源！`, 'info')
+    if (anyAborted) {
+      showToast(`检测已中断！已保留当前已检测出的 ${invalidCnt} 个失效书源。`, 'info')
     } else {
       showToast(`🎉 检测完成！通过: ${validCnt} 个，未通过: ${invalidCnt} 个！已自动标记具体失败原因！`, invalidCnt > 0 ? 'warning' : 'success')
     }
@@ -639,9 +669,8 @@ export function SourceEditorView() {
     try {
       const res = await window.api?.novelClearAllSources?.()
       if (res?.success) {
+        resetBatchTestState()
         showToast('已成功清空所有书源！当前处于纯净空书源模式。', 'success')
-        setSelectedIds(new Set())
-        setInvalidIds(new Set())
         reloadSources()
       } else {
         showToast('清空失败: ' + (res?.error || '未知错误'), 'error')

@@ -29,7 +29,13 @@ function encryptSpaToken(params) {
 /**
  * 发送 SPA 站后端加密 API 请求
  */
-export async function requestSpaApi(host, endpoint, params) {
+export async function requestSpaApi(host, endpoint, params, options = {}) {
+  const signal = options?.signal || null
+  if (signal?.aborted) {
+    const err = new Error('请求已中止')
+    err.name = 'AbortError'
+    throw err
+  }
   const token = encryptSpaToken(params)
   if (!token) return null
   const url = `${host.replace(/\/+$/, '')}/api/${endpoint}?token=${token}`
@@ -38,12 +44,14 @@ export async function requestSpaApi(host, endpoint, params) {
       headers: {
         'Referer': host,
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-      }
+      },
+      signal
     }, 2, 8000)
     if (res && res.trim().startsWith('{')) {
       return JSON.parse(res)
     }
   } catch (e) {
+    if (signal?.aborted || e?.name === 'AbortError') throw e
     console.warn(`[RuleEngine:SPA] Request ${url} failed:`, e.message)
   }
   return null
@@ -68,10 +76,15 @@ function encodeGBK(str) {
 /**
  * 封装通用 Legado 3.0 java.ajax 异步调用
  */
-export async function executeLegadoAjax(arg, contextBaseUrl = '') {
+export async function executeLegadoAjax(arg, contextBaseUrl = '', signal = null) {
+  if (signal?.aborted) {
+    const err = new Error('请求已中止')
+    err.name = 'AbortError'
+    throw err
+  }
   try {
     let url = ''
-    let options = { method: 'GET', headers: {} }
+    let options = { method: 'GET', headers: {}, signal }
 
     if (typeof arg === 'string') {
       const trimmed = arg.trim()
@@ -114,6 +127,7 @@ export async function executeLegadoAjax(arg, contextBaseUrl = '') {
     const res = await fetchWithRetry(url, options, 2, 8000)
     return res || ''
   } catch (err) {
+    if (signal?.aborted || err?.name === 'AbortError') throw err
     console.warn('[Legado:java.ajax] 请求失败:', err.message)
     return ''
   }
@@ -170,7 +184,8 @@ export async function evalLegadoJsAsync(jsCode, env = {}) {
     result = '',
     baseUrl = '',
     source = {},
-    html = ''
+    html = '',
+    signal = null
   } = env
 
   const originUrl = baseUrl || source.bookSourceUrl || ''
@@ -178,7 +193,7 @@ export async function evalLegadoJsAsync(jsCode, env = {}) {
   // 1. 构建 java 扩展环境
   const java = {
     ajax: async (arg) => {
-      return await executeLegadoAjax(arg, originUrl)
+      return await executeLegadoAjax(arg, originUrl, signal)
     },
     md5Encode: (str) => {
       try {
@@ -314,8 +329,14 @@ export async function evalLegadoJsAsync(jsCode, env = {}) {
     `)
 
     const out = await fn(result, originUrl, safeSource, java, org, CryptoJS)
+    if (signal?.aborted) {
+      const err = new Error('请求已中止')
+      err.name = 'AbortError'
+      throw err
+    }
     return out != null ? out : result
   } catch (err) {
+    if (signal?.aborted || err?.name === 'AbortError') throw err
     console.warn('[Legado:evalLegadoJsAsync] 执行失败:', err.message)
     return result
   }
@@ -1384,7 +1405,13 @@ export class RuleSource {
   /**
    * 发起 HTTP 请求（支持精确的 GET/POST/Cookie 与 GBK/UTF-8 自动探测）
    */
-  async _request(urlOrConfig, keyword) {
+  async _request(urlOrConfig, keyword = '', options = {}) {
+    const signal = options?.signal || (typeof urlOrConfig === 'object' && urlOrConfig ? urlOrConfig.signal : null) || null
+    if (signal?.aborted) {
+      const abortErr = new Error('请求已中止')
+      abortErr.name = 'AbortError'
+      throw abortErr
+    }
     const searchRule = this.rule.search || {}
     let rawUrl = typeof urlOrConfig === 'string' ? urlOrConfig : (urlOrConfig.url || '')
     let method = (urlOrConfig.method || searchRule.method || 'get').toUpperCase()
@@ -1448,6 +1475,11 @@ export class RuleSource {
     let lastError = null
 
     for (const enc of encodings) {
+      if (signal?.aborted) {
+        const abortErr = new Error('请求已中止')
+        abortErr.name = 'AbortError'
+        throw abortErr
+      }
       try {
         const isGbk = enc === 'gbk'
         let url = rawUrl
@@ -1521,13 +1553,17 @@ export class RuleSource {
         const html = await fetchWithRetry(url, {
           method,
           headers,
-          body: bodyData
+          body: bodyData,
+          signal
         }, 1, 4500)
 
         if (html && html.length > 30) {
           return html
         }
       } catch (err) {
+        if (signal?.aborted || err?.name === 'AbortError') {
+          throw err
+        }
         lastError = err
         // 若首轮请求因网络超时、DNS/连接失败或 HTTP 403/404/5xx 报错，换编码重试毫无意义，立即中止以释放并发槽
         const msg = String(err?.message || '')
@@ -1542,7 +1578,13 @@ export class RuleSource {
   }
 
   // ─── 搜索 ───────────────────────────────────────────
-  async search(keyword) {
+  async search(keyword, options = {}) {
+    const signal = options?.signal || null
+    if (signal?.aborted) {
+      const abortErr = new Error('请求已中止')
+      abortErr.name = 'AbortError'
+      throw abortErr
+    }
     const s = this.rule.search
     if (!s || s.disabled) return []
 
@@ -1612,7 +1654,7 @@ export class RuleSource {
         targetUrl = this._absUrl(targetUrl)
       }
 
-      const html = await this._request({ ...reqConfig, url: targetUrl }, keyword)
+      const html = await this._request({ ...reqConfig, url: targetUrl }, keyword, { signal })
       if (!html) return []
 
       // 1. 优先自动检测是否为 JSON 响应（支持现代 SPA / API 书源）
@@ -1871,13 +1913,20 @@ export class RuleSource {
       }
       return results
     } catch (e) {
+      if (signal?.aborted || e?.name === 'AbortError') throw e
       console.warn(`[RuleSource:${this.name}] search error:`, e.message)
       return []
     }
   }
 
   // ─── 获取章节目录 ────────────────────────────────────
-  async getChapters(novelUrl) {
+  async getChapters(novelUrl, options = {}) {
+    const signal = options?.signal || null
+    if (signal?.aborted) {
+      const abortErr = new Error('请求已中止')
+      abortErr.name = 'AbortError'
+      throw abortErr
+    }
     const book = this.rule.book || {}
     const toc = this.rule.toc || {}
 
@@ -1891,10 +1940,10 @@ export class RuleSource {
         const host = this.baseUrl || (novelUrl.match(/^(https?:\/\/[^/]+)/) ? novelUrl.match(/^(https?:\/\/[^/]+)/)[1] : '')
         if (host) {
           try {
-            const bookData = await requestSpaApi(host, 'book', { id: Number(bookId) || bookId })
+            const bookData = await requestSpaApi(host, 'book', { id: Number(bookId) || bookId }, { signal })
             if (bookData && bookData.title) {
               const dirId = bookData.dirid || bookId
-              const listData = await requestSpaApi(host, 'booklist', { id: Number(dirId) || dirId })
+              const listData = await requestSpaApi(host, 'booklist', { id: Number(dirId) || dirId }, { signal })
               if (listData && Array.isArray(listData.list) && listData.list.length > 0) {
                 const chapters = listData.list.map((chName, idx) => ({
                   title: toSimplified(chName),
@@ -1909,12 +1958,14 @@ export class RuleSource {
                 }
               }
             }
-          } catch (_) {}
+          } catch (spaErr) {
+            if (signal?.aborted || spaErr?.name === 'AbortError') throw spaErr
+          }
         }
       }
 
       // 1. 传统服务端渲染站点：请求详情页 HTML
-      const detailHtml = await fetchWithRetry(novelUrl)
+      const detailHtml = await fetchWithRetry(novelUrl, { signal })
       const $detail = cheerio.load(detailHtml)
 
       const rawDetailTitle = (
@@ -1972,7 +2023,7 @@ export class RuleSource {
         }
       }
 
-      let tocHtml = tocUrl === novelUrl ? detailHtml : await fetchWithRetry(tocUrl)
+      let tocHtml = tocUrl === novelUrl ? detailHtml : await fetchWithRetry(tocUrl, { signal })
       const $toc = cheerio.load(tocHtml)
 
       // 处理目录分页（如果有 nextPage）
@@ -2055,9 +2106,11 @@ export class RuleSource {
         })
         if (secondaryTocUrl && secondaryTocUrl !== tocUrl && secondaryTocUrl !== novelUrl) {
           try {
-            const secHtml = await fetchWithRetry(secondaryTocUrl)
+            const secHtml = await fetchWithRetry(secondaryTocUrl, { signal })
             extractChapters(cheerio.load(secHtml), secondaryTocUrl)
-          } catch (_) {}
+          } catch (secErr) {
+            if (signal?.aborted || secErr?.name === 'AbortError') throw secErr
+          }
         }
       }
 
@@ -2075,13 +2128,21 @@ export class RuleSource {
         const $opts = $toc(nextPageSel)
         if ($opts.length > 1) {
           for (let i = 1; i < Math.min($opts.length, 30); i++) {
+            if (signal?.aborted) {
+              const abortErr = new Error('请求已中止')
+              abortErr.name = 'AbortError'
+              throw abortErr
+            }
             const optVal = $toc($opts[i]).attr('value') || $toc($opts[i]).text().trim()
             if (!optVal) continue
             const nextUrl = optVal.startsWith('http') ? optVal : this._absUrl(optVal, tocUrl || novelUrl)
             try {
-              const nextHtml = await fetchWithRetry(nextUrl)
+              const nextHtml = await fetchWithRetry(nextUrl, { signal })
               extractChapters(cheerio.load(nextHtml), nextUrl)
-            } catch (_) { break }
+            } catch (nextErr) {
+              if (signal?.aborted || nextErr?.name === 'AbortError') throw nextErr
+              break
+            }
           }
         }
       }
@@ -2184,7 +2245,7 @@ export class RuleSource {
           const relatedPosts = []
           try {
             let activeQuery = bbsInfo.mainName
-            let firstPage = await this.search(activeQuery)
+            let firstPage = await this.search(activeQuery, { signal })
 
             // 通用长书名自动降级回退机制：若全名检索结果为空，且书名较长（>3字符），使用逐字连续自适应滑动探测
             if ((!firstPage || firstPage.length === 0) && bbsInfo.mainName.length > 3) {
@@ -2204,14 +2265,21 @@ export class RuleSource {
               }
 
               for (const fbQuery of fallbackCandidates) {
+                if (signal?.aborted) {
+                  const abortErr = new Error('请求已中止')
+                  abortErr.name = 'AbortError'
+                  throw abortErr
+                }
                 try {
-                  const fbRes = await this.search(fbQuery)
+                  const fbRes = await this.search(fbQuery, { signal })
                   if (Array.isArray(fbRes) && fbRes.length > 0) {
                     firstPage = fbRes
                     activeQuery = fbQuery
                     break
                   }
-                } catch (_) {}
+                } catch (fbErr) {
+                  if (signal?.aborted || fbErr?.name === 'AbortError') throw fbErr
+                }
               }
             }
 
@@ -2219,11 +2287,16 @@ export class RuleSource {
               relatedPosts.push(...firstPage)
               if (firstPage.length >= 20 && this.rule.search?.url) {
                 for (let page = 2; page <= 10; page++) {
+                  if (signal?.aborted) {
+                    const abortErr = new Error('请求已中止')
+                    abortErr.name = 'AbortError'
+                    throw abortErr
+                  }
                   try {
                     const nextUrl = this.rule.search.url
                       .replace('%s', encodeURIComponent(activeQuery))
                       .replace(/([?&]p=)\d+/, `$1${page}`)
-                    const html = await fetchWithRetry(nextUrl)
+                    const html = await fetchWithRetry(nextUrl, { signal })
                     const $p = cheerio.load(html)
                     const pageItems = []
                     $p('li.l-m1 a, td.gold_td a, .search-result a').each((_, a) => {
@@ -2239,7 +2312,10 @@ export class RuleSource {
                     if (pageItems.length === 0) break
                     relatedPosts.push(...pageItems)
                     if (pageItems.length < 15) break
-                  } catch (_) { break }
+                  } catch (pageErr) {
+                    if (signal?.aborted || pageErr?.name === 'AbortError') throw pageErr
+                    break
+                  }
                 }
               }
             }
@@ -2253,16 +2329,21 @@ export class RuleSource {
             }
             if (cleanAuthor && cleanAuthor.length >= 2) {
               try {
-                const authorPosts = await this.search(cleanAuthor)
+                const authorPosts = await this.search(cleanAuthor, { signal })
                 const allAuthorPosts = Array.isArray(authorPosts) ? [...authorPosts] : []
                 // 若首页结果丰富且书源支持翻页，继续翻至第 2~4 页以深度召回历史老帖与总目录帖
                 if (allAuthorPosts.length >= 40 && this.rule.search?.url) {
                   for (let page = 2; page <= 4; page++) {
+                    if (signal?.aborted) {
+                      const abortErr = new Error('请求已中止')
+                      abortErr.name = 'AbortError'
+                      throw abortErr
+                    }
                     try {
                       const nextUrl = this.rule.search.url
                         .replace('%s', encodeURIComponent(cleanAuthor))
                         .replace(/([?&]p=)\d+/, `$1${page}`)
-                      const html = await fetchWithRetry(nextUrl)
+                      const html = await fetchWithRetry(nextUrl, { signal })
                       const $p = cheerio.load(html)
                       const pageItems = []
                       $p('li.l-m1 a, td.gold_td a, .search-result a').each((_, a) => {
@@ -2278,7 +2359,10 @@ export class RuleSource {
                       if (pageItems.length === 0) break
                       allAuthorPosts.push(...pageItems)
                       if (pageItems.length < 30) break
-                    } catch (_) { break }
+                    } catch (apPageErr) {
+                      if (signal?.aborted || apPageErr?.name === 'AbortError') throw apPageErr
+                      break
+                    }
                   }
                 }
 
@@ -2292,9 +2376,13 @@ export class RuleSource {
                     }
                   }
                 }
-              } catch (_) {}
+              } catch (authorErr) {
+                if (signal?.aborted || authorErr?.name === 'AbortError') throw authorErr
+              }
             }
-          } catch (_) {}
+          } catch (relErr) {
+            if (signal?.aborted || relErr?.name === 'AbortError') throw relErr
+          }
 
           if (relatedPosts.length > 0) {
             let summaryPostToExpand = null
@@ -2325,7 +2413,7 @@ export class RuleSource {
             // 若单帖入口且搜索到了历史汇总帖，递归拉取汇总帖补全历史前文
             if (summaryPostToExpand && summaryPostToExpand.url !== novelUrl) {
               try {
-                const sumHtml = await fetchWithRetry(summaryPostToExpand.url)
+                const sumHtml = await fetchWithRetry(summaryPostToExpand.url, { signal })
                 const $sum = cheerio.load(sumHtml)
                 const contentHtml = $sum('.post-content, pre, #post-content').html() || ''
                 const part2MarkerIndex = contentHtml.search(/(?:第二部|下部|后部)/)
@@ -2386,7 +2474,9 @@ export class RuleSource {
                   end: sumSelfInfo ? sumSelfInfo.end : 3000,
                   partNumber: sumSelfInfo ? sumSelfInfo.partNumber : 1
                 })
-              } catch (_) {}
+              } catch (sumErr) {
+                if (signal?.aborted || sumErr?.name === 'AbortError') throw sumErr
+              }
             }
           }
 
@@ -2542,6 +2632,7 @@ export class RuleSource {
             }
           }
         } catch (aggErr) {
+          if (signal?.aborted || aggErr?.name === 'AbortError') throw aggErr
           console.warn(`[RuleSource:${this.name}] BBS 全本聚合异常:`, aggErr.message)
         }
       }
@@ -2554,7 +2645,13 @@ export class RuleSource {
   }
 
   // ─── 获取章节正文 ────────────────────────────────────
-  async getContent(chapterUrl) {
+  async getContent(chapterUrl, options = {}) {
+    const signal = options?.signal || null
+    if (signal?.aborted) {
+      const abortErr = new Error('请求已中止')
+      abortErr.name = 'AbortError'
+      throw abortErr
+    }
     const ch = this.rule.chapter || {}
     chapterUrl = String(chapterUrl || '').replace(/#[^/]*\//, '/')
     try {
@@ -2569,19 +2666,21 @@ export class RuleSource {
             const chapterData = await requestSpaApi(host, 'chapter', {
               id: Number(bookId) || bookId,
               chapterid: Number(chapterId) || chapterId
-            })
+            }, { signal })
             if (chapterData && chapterData.txt) {
               const cleanTxt = cleanContent(chapterData.txt)
               if (cleanTxt && cleanTxt.length > 10) {
                 return applyFilterTxt(cleanTxt, ch.filterTxt || '')
               }
             }
-          } catch (_) {}
+          } catch (spaErr) {
+            if (signal?.aborted || spaErr?.name === 'AbortError') throw spaErr
+          }
         }
       }
 
       // 1. 传统 HTML 站点：请求章节正文 HTML
-      const html = await fetchWithRetry(chapterUrl)
+      const html = await fetchWithRetry(chapterUrl, { signal })
       let rawResult = html
       let contentRule = (ch.content || '').trim()
       let text = ''
@@ -2621,7 +2720,8 @@ export class RuleSource {
                 name: this.name,
                 bookSourceUrl: this.baseUrl
               },
-              html: html
+              html: html,
+              signal
             })
 
             if (evalResult) {
@@ -2635,6 +2735,7 @@ export class RuleSource {
               }
             }
           } catch (e) {
+            if (signal?.aborted || e?.name === 'AbortError') throw e
             console.warn(`[RuleSource:${this.name}] Legado JS 执行异常:`, e.message)
           }
         }

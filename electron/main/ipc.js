@@ -21,7 +21,7 @@ import { extractMobiMeta, extractMobiContent } from './parsers/mobi'
 import { extractTxtMeta, readTxtFile } from './parsers/txt'
 import {
   searchNovels, getNovelChapters, getChapterContent, getAllSourcesInfo, getAllSourcesDetail,
-  saveOrUpdateSource, deleteSource, clearAllSources, resetDefaultSources, testSingleSource, toggleSourceEnabled, batchToggleSources, exportSourcesJson,
+  saveOrUpdateSource, deleteSource, clearAllSources, resetDefaultSources, testSingleSource, cancelBatchTests, toggleSourceEnabled, batchToggleSources, exportSourcesJson,
   importCustomSource, importSourceFromUrl, cancelSearch, autoSniffNovelSource
 } from './novel/sourceManager'
 import {
@@ -562,6 +562,7 @@ export function setupIpcHandlers() {
   ipcMain.handle('novel-clear-all-sources', () => clearAllSources())
   ipcMain.handle('novel-reset-default-sources', () => resetDefaultSources())
   ipcMain.handle('novel-test-single-source', (_, id, kw) => testSingleSource(id, kw))
+  ipcMain.handle('novel-cancel-batch-test', async (_, runId) => cancelBatchTests(runId))
   ipcMain.handle('novel-auto-sniff-rule', async (_, input) => {
     try {
       const res = await autoSniffNovelSource(input)

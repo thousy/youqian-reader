@@ -1,10 +1,20 @@
-# YouQian书籍阅读器 📚 (V2.2.35)
+# YouQian书籍阅读器 📚 (V2.2.36)
 
-[![Version](https://img.shields.io/badge/version-2.2.35-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-2.2.36-blue.svg)](package.json)
 [![Platform](https://img.shields.io/badge/platform-Windows-lightgrey.svg)](package.json)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](package.json)
 
 **YouQian书籍阅读器 (YouQian Reader)** 是一款专为极致阅读体验打造的跨时代桌面电子书阅读器。它完美支持 **EPUB, MOBI, AZW3, PDF, TXT** 等主流格式，配备如实体纸质书般优雅的双栏流式排版，拥有毫秒级瞬开响应与极速翻页交互。
+
+---
+
+## 🚀 V2.2.36 根治书源批量检测中断后重导触发双任务并行竞态 (Release Notes)
+* **废弃共享中断开关，全面引入单调递增 `runId` 代次隔离**：
+  * 解决此前“中断检测 -> 重导书源 -> 再次检测”时新任务重置共享 `stopBatchRef.current = false` 导致旧在途并发 Worker 原地复活、与新任务同时执行并交错污染进度条/失效勾选列表的竞态问题；
+  * 每次批量检测均申请唯一 `runId`，在循环入口、IPC 返回后、计数刷新及收尾清理全链路严格校验代次，旧任务回调自动静默退出。
+* **主进程 `AbortSignal` 全链路网络穿透中止**：
+  * 新增 `novel-cancel-batch-test` IPC 通道与 `cancelBatchTests(runId)` 调度控制器，将 `AbortSignal` 透传至 `doFetch`、`rawHttpsRequest`、`fetchWithRetry` 及规则引擎底层，点击中断或执行导入/清空/删除操作时立即中止未完成的底层网络请求与重试等待，绝不占用新任务连接槽或张冠李戴；
+* **重导与清空状态自动归零**：导入新 JSON 书源或清空/重置后自动重置旧检测失效清单、错误详情与进度计数，消除新旧数据混杂。
 
 ---
 

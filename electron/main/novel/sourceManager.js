@@ -21,6 +21,7 @@ const HARDCODED_SOURCES = [fastSearchSource, superSource]
 let RULE_SOURCES = []
 let CUSTOM_SOURCES = []
 let disabledSourceIds = new Set()
+let deletedSourceIds = new Set()
 
 function getDisabledSourcesFilePath() {
   return join(getPortableDataDir(), 'disabled_sources.json')
@@ -123,11 +124,12 @@ export function getEnabledSources() {
   return getAllSources().filter(s => s.enabled && !disabledSourceIds.has(s.id))
 }
 
-export function getSourceById(id) {
+export function getSourceById(id, exactOnly = false) {
   if (!id) return null
-  const all = getAllSources()
-  return all.find(s => s.id === id) ||
-    all.find(s => s.name === id) ||
+  const all = getAllSources().filter(s => !deletedSourceIds.has(s.id))
+  const exact = all.find(s => s.id === id)
+  if (exact || exactOnly) return exact || null
+  return all.find(s => s.name === id) ||
     all.find(s => s.name && id.includes(s.name)) ||
     all.find(s => s.baseUrl && (id.includes(s.baseUrl) || s.baseUrl.includes(id))) ||
     all.find(s => s.rule?.url && (id.includes(s.rule.url) || s.rule.url.includes(id))) ||
@@ -135,6 +137,39 @@ export function getSourceById(id) {
 }
 
 let activeSearchToken = 0
+const activeBatchControllers = new Map()
+const cancelledBatchRunIds = new Set()
+const MAX_CANCELLED_RUN_IDS = 100
+
+function markBatchRunCancelled(runId) {
+  if (runId === null || runId === undefined || runId === '') return
+  cancelledBatchRunIds.add(runId)
+  while (cancelledBatchRunIds.size > MAX_CANCELLED_RUN_IDS) {
+    const oldest = cancelledBatchRunIds.values().next().value
+    cancelledBatchRunIds.delete(oldest)
+  }
+}
+
+/**
+ * 取消正在进行的书源批量检测任务（支持按 runId 精确取消或全量取消）
+ */
+export function cancelBatchTests(runId = null) {
+  if (runId !== null && runId !== undefined && runId !== '') {
+    markBatchRunCancelled(runId)
+    const controller = activeBatchControllers.get(runId)
+    if (controller) {
+      try { controller.abort() } catch (_) {}
+      activeBatchControllers.delete(runId)
+    }
+  } else {
+    for (const [id, controller] of activeBatchControllers.entries()) {
+      markBatchRunCancelled(id)
+      try { controller.abort() } catch (_) {}
+    }
+    activeBatchControllers.clear()
+  }
+  return { success: true }
+}
 
 /**
  * 取消当前搜索
@@ -195,12 +230,41 @@ function isHealthyNovelHtml(html) {
  * @param {string|object} optionsOrKeyword 关键词或配置对象 { keyword, timeoutSeconds, checkItems: { search, explore, detail, toc, content } }
  */
 export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
-  const source = getSourceById(sourceId)
-  if (!source) return { success: false, error: '未找到该书源' }
-
   const options = typeof optionsOrKeyword === 'object' && optionsOrKeyword !== null
     ? optionsOrKeyword
     : { keyword: typeof optionsOrKeyword === 'string' ? optionsOrKeyword : '我的' }
+
+  const runId = options.runId ?? null
+  const exactId = Boolean(options.exactId)
+  const hasRunId = runId !== null && runId !== undefined && runId !== ''
+
+  let signal = options.signal || null
+  if (hasRunId) {
+    if (cancelledBatchRunIds.has(runId)) {
+      return { success: false, aborted: true, failedStage: 'aborted', error: '检测已中断' }
+    }
+    let controller = activeBatchControllers.get(runId)
+    if (!controller) {
+      controller = new AbortController()
+      activeBatchControllers.set(runId, controller)
+      while (activeBatchControllers.size > 20) {
+        const oldestKey = activeBatchControllers.keys().next().value
+        activeBatchControllers.delete(oldestKey)
+      }
+    }
+    signal = controller.signal
+  }
+
+  const isAborted = () => Boolean((hasRunId && cancelledBatchRunIds.has(runId)) || signal?.aborted)
+  const abortedResult = () => ({ success: false, aborted: true, failedStage: 'aborted', error: '检测已中断' })
+
+  if (isAborted()) return abortedResult()
+
+  const source = getSourceById(sourceId, exactId)
+  if (!source) {
+    if (isAborted()) return abortedResult()
+    return { success: false, error: '未找到该书源' }
+  }
 
   const timeoutSeconds = Math.max(3, Math.min(300, Number(options.timeoutSeconds) || 60))
   const checkItems = options.checkItems || { search: true, explore: false, detail: true, toc: true, content: true }
@@ -228,15 +292,72 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
   }
 
   const startTime = Date.now()
+  const deadline = startTime + timeoutSeconds * 1000
   const stageTimeoutSec = Math.min(10, Math.max(3, Math.round(timeoutSeconds / 4)))
 
-  // 包装超时执行函数（阶段快探超时 + 总超时保护）
-  const runWithTimeout = (promise, sec, stageName) => {
-    const actualSec = Math.min(sec, Math.max(3, Math.round(timeoutSeconds - (Date.now() - startTime) / 1000)))
-    return Promise.race([
-      promise,
-      new Promise((_, reject) => setTimeout(() => reject(new Error(`${stageName}阶段请求超时 (${actualSec}秒)`)), Math.max(1000, actualSec * 1000)))
-    ])
+  // 包装超时执行函数（统一全局截止时间 + AbortSignal 联动 + 定时器清理）
+  const runWithTimeout = (promise, maxSec, stageName) => {
+    Promise.resolve(promise).catch(() => {})
+    if (isAborted()) {
+      const abortErr = new Error('检测已中断')
+      abortErr.name = 'AbortError'
+      return Promise.reject(abortErr)
+    }
+    const remainMs = deadline - Date.now()
+    if (remainMs <= 0) {
+      return Promise.reject(new Error(`${stageName}阶段请求超时 (已达总超时上限 ${timeoutSeconds}秒)`))
+    }
+    const cappedMs = Math.min(maxSec * 1000, remainMs)
+    const cappedSec = Math.max(1, Math.round(cappedMs / 1000))
+
+    return new Promise((resolve, reject) => {
+      let settled = false
+      let onAbort = null
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort)
+          onAbort = null
+        }
+        reject(new Error(`${stageName}阶段请求超时 (${cappedSec}秒)`))
+      }, cappedMs)
+
+      if (signal) {
+        onAbort = () => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          const abortErr = new Error('检测已中断')
+          abortErr.name = 'AbortError'
+          reject(abortErr)
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+
+      Promise.resolve(promise).then(
+        (val) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          if (signal && onAbort) {
+            signal.removeEventListener('abort', onAbort)
+            onAbort = null
+          }
+          resolve(val)
+        },
+        (err) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          if (signal && onAbort) {
+            signal.removeEventListener('abort', onAbort)
+            onAbort = null
+          }
+          reject(err)
+        }
+      )
+    })
   }
 
   try {
@@ -245,13 +366,19 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
 
     // 1. 【搜索】校验
     if (checkItems.search !== false) {
+      if (isAborted()) return abortedResult()
       let searchRes = null
       let networkDead = false
 
       for (const kw of candidateKeywords) {
         if (!kw) continue
+        if (isAborted()) return abortedResult()
+        if (Date.now() >= deadline) {
+          return { success: false, failedStage: 'search', error: `搜索阶段请求超时 (已达总超时上限 ${timeoutSeconds}秒)` }
+        }
         try {
-          const res = await runWithTimeout(source.search(kw), stageTimeoutSec, '搜索')
+          const res = await runWithTimeout(source.search(kw, { signal }), stageTimeoutSec, '搜索')
+          if (isAborted()) return abortedResult()
           if (Array.isArray(res) && res.length > 0) {
             const filtered = res.filter(b => {
               const title = (b.title || '').trim()
@@ -267,6 +394,7 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
             }
           }
         } catch (err) {
+          if (isAborted() || err?.name === 'AbortError') return abortedResult()
           const errMsg = (err.message || '').toLowerCase()
           // 🚀 网络级硬性失败（DNS解析失败/连接拒绝/超时）直接快速熔断，不再浪费时间轮询其他词！
           if (errMsg.includes('enotfound') || errMsg.includes('econnrefused') || errMsg.includes('timeout') || errMsg.includes('超时') || errMsg.includes('fetch failed')) {
@@ -275,6 +403,8 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
           }
         }
       }
+
+      if (isAborted()) return abortedResult()
 
       if (searchRes && searchRes.length > 0) {
         validBooks = searchRes
@@ -288,12 +418,14 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
         try {
           const testPingUrl = source.baseUrl || source.rule?.url || ''
           if (testPingUrl && testPingUrl.startsWith('http')) {
-            const pingHtml = await runWithTimeout(source._request(testPingUrl), 4, '连通性')
+            const pingHtml = await runWithTimeout(source._request(testPingUrl, '', { signal }), 4, '连通性')
+            if (isAborted()) return abortedResult()
             if (isHealthyNovelHtml(pingHtml)) {
               isAlive = true
             }
           }
         } catch (err) {
+          if (isAborted() || err?.name === 'AbortError') return abortedResult()
           pingErr = err
         }
 
@@ -311,6 +443,7 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
 
     // 2. 【发现】校验
     if (checkItems.explore) {
+      if (isAborted()) return abortedResult()
       const exploreUrl = source.rule?.exploreUrl || source.rule?.rawLegadoRule?.exploreUrl || source.rule?.explore?.url
       if (exploreUrl) {
         try {
@@ -321,7 +454,8 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
             targetExplore = `${source.baseUrl.replace(/\/+$/, '')}/${targetExplore.replace(/^\/+/, '')}`
           }
           if (targetExplore.startsWith('http')) {
-            const expHtml = await runWithTimeout(source._request(targetExplore), timeoutSeconds, '发现')
+            const expHtml = await runWithTimeout(source._request(targetExplore, '', { signal }), timeoutSeconds, '发现')
+            if (isAborted()) return abortedResult()
             if (!expHtml || expHtml.length < 50 || isRiskOrBlocked(expHtml)) {
               return { success: false, failedStage: 'explore', error: '发现页响应无效或被拦截' }
             }
@@ -330,6 +464,7 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
             resultDetails.passedStages.push('explore')
           }
         } catch (expErr) {
+          if (isAborted() || expErr?.name === 'AbortError') return abortedResult()
           return { success: false, failedStage: 'explore', error: `发现页测试失败: ${expErr.message}` }
         }
       } else {
@@ -338,6 +473,7 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
     }
 
     // 3. 【详情】校验
+    if (isAborted()) return abortedResult()
     if (!firstBook && (checkItems.detail || checkItems.toc || checkItems.content)) {
       const sampleUrl = source.rule?.sampleNovelUrl || source.baseUrl
       if (sampleUrl && sampleUrl.startsWith('http')) {
@@ -346,9 +482,11 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
     }
 
     if (checkItems.detail) {
+      if (isAborted()) return abortedResult()
       if (firstBook && firstBook.url) {
         try {
-          const detailHtml = await runWithTimeout(source._request(firstBook.url), timeoutSeconds, '详情')
+          const detailHtml = await runWithTimeout(source._request(firstBook.url, '', { signal }), timeoutSeconds, '详情')
+          if (isAborted()) return abortedResult()
           if (!detailHtml || detailHtml.length < 30 || isRiskOrBlocked(detailHtml)) {
             if (!resultDetails.isConnectedAlive) {
               return { success: false, failedStage: 'detail', error: '书籍详情页被拦截或无法访问' }
@@ -357,6 +495,7 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
             resultDetails.passedStages.push('detail')
           }
         } catch (detErr) {
+          if (isAborted() || detErr?.name === 'AbortError') return abortedResult()
           if (!resultDetails.isConnectedAlive) {
             return { success: false, failedStage: 'detail', error: `书籍详情页请求失败: ${detErr.message}` }
           }
@@ -371,13 +510,20 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
     // 4. 【目录】校验（带多书籍容错，避免单本书偶然下架误杀全源）
     let tocResult = null
     if (checkItems.toc) {
+      if (isAborted()) return abortedResult()
       if (validBooks.length > 0 || (firstBook && firstBook.url)) {
         const candidateBooks = validBooks.length > 0 ? validBooks.slice(0, 3) : [firstBook]
         let lastTocErr = null
 
         for (const book of candidateBooks) {
+          if (isAborted()) return abortedResult()
+          if (Date.now() >= deadline) {
+            lastTocErr = lastTocErr || new Error(`目录阶段请求超时 (已达总超时上限 ${timeoutSeconds}秒)`)
+            break
+          }
           try {
-            const res = await runWithTimeout(source.getChapters(book.url), timeoutSeconds, '目录')
+            const res = await runWithTimeout(source.getChapters(book.url, { signal }), timeoutSeconds, '目录')
+            if (isAborted()) return abortedResult()
             if (res && Array.isArray(res.chapters) && res.chapters.length > 0) {
               const firstCh = res.chapters[0]
               if (firstCh && firstCh.title && !isRiskOrBlocked(firstCh.title)) {
@@ -387,6 +533,7 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
               }
             }
           } catch (err) {
+            if (isAborted() || err?.name === 'AbortError') return abortedResult()
             lastTocErr = err
           }
         }
@@ -408,16 +555,20 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
 
     // 5. 【正文】校验（带多章节容错）
     if (checkItems.content) {
+      if (isAborted()) return abortedResult()
       let testChapters = []
       if (tocResult && Array.isArray(tocResult.chapters) && tocResult.chapters.length > 0) {
         testChapters = tocResult.chapters.slice(0, 3)
       } else if (firstBook && firstBook.url) {
         try {
-          const tempToc = await runWithTimeout(source.getChapters(firstBook.url), timeoutSeconds, '获取章节')
+          const tempToc = await runWithTimeout(source.getChapters(firstBook.url, { signal }), timeoutSeconds, '获取章节')
+          if (isAborted()) return abortedResult()
           if (tempToc && Array.isArray(tempToc.chapters) && tempToc.chapters.length > 0) {
             testChapters = tempToc.chapters.slice(0, 3)
           }
-        } catch (_) {}
+        } catch (tocErr) {
+          if (isAborted() || tocErr?.name === 'AbortError') return abortedResult()
+        }
       }
 
       if (testChapters.length > 0) {
@@ -426,8 +577,14 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
 
         for (const ch of testChapters) {
           if (!ch.url) continue
+          if (isAborted()) return abortedResult()
+          if (Date.now() >= deadline) {
+            lastContentErr = lastContentErr || new Error(`正文阶段请求超时 (已达总超时上限 ${timeoutSeconds}秒)`)
+            break
+          }
           try {
-            const content = await runWithTimeout(source.getContent(ch.url), timeoutSeconds, '正文')
+            const content = await runWithTimeout(source.getContent(ch.url, { signal }), timeoutSeconds, '正文')
+            if (isAborted()) return abortedResult()
             if (content && content.length > 20 && !isRiskOrBlocked(content) && !content.includes('【获取') && !content.includes('【正文内容为空')) {
               resultDetails.contentLength = content.length
               resultDetails.passedStages.push('content')
@@ -435,6 +592,7 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
               break
             }
           } catch (err) {
+            if (isAborted() || err?.name === 'AbortError') return abortedResult()
             lastContentErr = err
           }
         }
@@ -453,6 +611,8 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
       }
     }
 
+    if (isAborted()) return abortedResult()
+
     resultDetails.durationMs = Date.now() - startTime
     return {
       success: true,
@@ -460,6 +620,9 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
       ...resultDetails
     }
   } catch (err) {
+    if (isAborted() || err?.name === 'AbortError') {
+      return abortedResult()
+    }
     const msg = err.message || ''
     const failedStage = err.failedStage || 'unknown'
     if (isRiskOrBlocked(msg)) {
@@ -632,11 +795,6 @@ export function getAllSourcesInfo() {
 }
 
 /**
- * 获取所有书源的完整详细配置与规则
- */
-let deletedSourceIds = new Set()
-
-/**
  * 获取全量有效的书源详情列表（已被删除/清空的书源彻底在列表中擦除，不予展示）
  */
 export function getAllSourcesDetail() {
@@ -727,6 +885,7 @@ export function saveOrUpdateSource(ruleObj) {
  * 删除书源（支持单个 ID 或批量 ID 数组，彻底在列表中剔除擦除，物理删除磁盘规则文件）
  */
 export function deleteSource(idOrIds) {
+  cancelBatchTests()
   try {
     const ids = Array.isArray(idOrIds) ? idOrIds : [idOrIds]
     const dir = getCustomRulesDir()
@@ -775,6 +934,7 @@ export function deleteSource(idOrIds) {
  * 清空所有书源（彻底删空归零，返回 0 个书源）
  */
 export function clearAllSources() {
+  cancelBatchTests()
   try {
     // 1. 删除所有自定义书源文件
     const dir = getCustomRulesDir()
@@ -806,6 +966,7 @@ export function clearAllSources() {
  * 重置/清空所有书源
  */
 export function resetDefaultSources() {
+  cancelBatchTests()
   return clearAllSources()
 }
 
@@ -1247,6 +1408,7 @@ function generateSourceId(rule, idx) {
  * 导入自定义书源（支持 阅读 3.0 / so-novel 等多格式书源 JSON）
  */
 export function importCustomSource(fileContent) {
+  cancelBatchTests()
   try {
     const parsed = JSON.parse(fileContent)
     const rawList = Array.isArray(parsed) ? parsed : [parsed]

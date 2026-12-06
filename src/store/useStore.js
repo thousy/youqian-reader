@@ -278,29 +278,95 @@ export const useStore = create((set, get) => ({
 
   // ===== 全局书源检测与多选状态 (跨 View 切换持续驻留) =====
   batchTesting: false,
+  _batchSeq: 0,
+  activeBatchRunId: 0,
   testConcurrency: 30,
   batchProgress: { current: 0, total: 0, validCount: 0, invalidCount: 0, concurrency: 30 },
-  stopBatchRef: { current: false },
   selectedSourceIds: new Set(),
   invalidSourceIds: new Set(),
   sourceErrors: {}, // { [sourceId]: '失败原因描述' }
 
-  setBatchTesting: (v) => set({ batchTesting: v }),
+  setBatchTesting: (v) => set(v ? { batchTesting: true } : { batchTesting: false, activeBatchRunId: 0 }),
   setTestConcurrency: (v) => set({ testConcurrency: Math.max(1, Math.min(60, parseInt(v) || 30)) }),
-  setBatchProgress: (p) => set(s => ({ batchProgress: { ...s.batchProgress, ...p } })),
-  setSelectedSourceIds: (setOrFn) => set(s => ({
-    selectedSourceIds: typeof setOrFn === 'function' ? setOrFn(s.selectedSourceIds) : setOrFn
-  })),
-  setInvalidSourceIds: (setOrFn) => set(s => ({
-    invalidSourceIds: typeof setOrFn === 'function' ? setOrFn(s.invalidSourceIds) : setOrFn
-  })),
-  setSourceErrors: (mapOrFn) => set(s => ({
-    sourceErrors: typeof mapOrFn === 'function' ? mapOrFn(s.sourceErrors) : { ...s.sourceErrors, ...mapOrFn }
-  })),
+  setBatchProgress: (p, expectedRunId = null) => set(s => {
+    if (expectedRunId !== null && s.activeBatchRunId !== expectedRunId) return s
+    return { batchProgress: { ...s.batchProgress, ...p } }
+  }),
+  setSelectedSourceIds: (setOrFn, expectedRunId = null) => set(s => {
+    if (expectedRunId !== null && s.activeBatchRunId !== expectedRunId) return s
+    return {
+      selectedSourceIds: typeof setOrFn === 'function' ? setOrFn(s.selectedSourceIds) : setOrFn
+    }
+  }),
+  setInvalidSourceIds: (setOrFn, expectedRunId = null) => set(s => {
+    if (expectedRunId !== null && s.activeBatchRunId !== expectedRunId) return s
+    return {
+      invalidSourceIds: typeof setOrFn === 'function' ? setOrFn(s.invalidSourceIds) : setOrFn
+    }
+  }),
+  setSourceErrors: (mapOrFn, expectedRunId = null) => set(s => {
+    if (expectedRunId !== null && s.activeBatchRunId !== expectedRunId) return s
+    return {
+      sourceErrors: typeof mapOrFn === 'function' ? mapOrFn(s.sourceErrors) : { ...s.sourceErrors, ...mapOrFn }
+    }
+  }),
   clearSourceErrors: () => set({ sourceErrors: {} }),
-  stopBatchTest: () => {
-    const { stopBatchRef } = get()
-    stopBatchRef.current = true
-    set({ batchTesting: false })
+  beginBatchTest: (totalCount, concurrency) => {
+    const state = get()
+    if (state.batchTesting) return null
+    const runId = (state._batchSeq || 0) + 1
+    set({
+      _batchSeq: runId,
+      activeBatchRunId: runId,
+      batchTesting: true,
+      batchProgress: {
+        current: 0,
+        total: totalCount,
+        validCount: 0,
+        invalidCount: 0,
+        concurrency
+      }
+    })
+    return runId
+  },
+  stopBatchTest: (silent = false) => {
+    const { activeBatchRunId, _batchSeq, batchTesting, batchProgress, showToast } = get()
+    if (!batchTesting && !activeBatchRunId) return
+    const runningId = activeBatchRunId
+    const nextSeq = (_batchSeq || 0) + 1
+    set({
+      _batchSeq: nextSeq,
+      activeBatchRunId: 0,
+      batchTesting: false
+    })
+    try {
+      const p = window.api?.novelCancelBatchTest?.(runningId || null)
+      if (p && typeof p.catch === 'function') p.catch(() => {})
+    } catch (_) {}
+    if (silent !== true) {
+      showToast?.(`已中断检测！已保留已检测出的 ${batchProgress?.invalidCount || 0} 个失效书源。`, 'info')
+    }
+  },
+  resetBatchTestState: () => {
+    const state = get()
+    if (state.batchTesting || state.activeBatchRunId) {
+      state.stopBatchTest(true)
+    }
+    const latest = get()
+    set({
+      _batchSeq: (latest._batchSeq || 0) + 1,
+      activeBatchRunId: 0,
+      batchTesting: false,
+      selectedSourceIds: new Set(),
+      invalidSourceIds: new Set(),
+      sourceErrors: {},
+      batchProgress: {
+        current: 0,
+        total: 0,
+        validCount: 0,
+        invalidCount: 0,
+        concurrency: latest.testConcurrency
+      }
+    })
   }
 }))
