@@ -22,7 +22,8 @@ import { extractTxtMeta, readTxtFile } from './parsers/txt'
 import {
   searchNovels, getNovelChapters, getChapterContent, getAllSourcesInfo, getAllSourcesDetail,
   saveOrUpdateSource, deleteSource, clearAllSources, resetDefaultSources, testSingleSource, cancelBatchTests, toggleSourceEnabled, batchToggleSources, exportSourcesJson,
-  importCustomSource, importSourceFromUrl, cancelSearch, autoSniffNovelSource
+  importCustomSource, importSourceFromUrl, cancelSearch, autoSniffNovelSource,
+  getSourceCheckStatusMap, flushSourceCheckStatus, clearSourceCheckStatus
 } from './novel/sourceManager'
 import {
   startDownload, cancelDownload, getTaskStatus, getAllTasks,
@@ -563,6 +564,9 @@ export function setupIpcHandlers() {
   ipcMain.handle('novel-reset-default-sources', () => resetDefaultSources())
   ipcMain.handle('novel-test-single-source', (_, id, kw) => testSingleSource(id, kw))
   ipcMain.handle('novel-cancel-batch-test', async (_, runId) => cancelBatchTests(runId))
+  ipcMain.handle('novel-get-source-check-status', () => getSourceCheckStatusMap())
+  ipcMain.handle('novel-flush-source-check-status', () => flushSourceCheckStatus())
+  ipcMain.handle('novel-clear-source-check-status', (_, ids) => clearSourceCheckStatus(ids ?? null))
   ipcMain.handle('novel-auto-sniff-rule', async (_, input) => {
     try {
       const res = await autoSniffNovelSource(input)

@@ -1,5 +1,5 @@
 import { readFileSync, existsSync, readdirSync, mkdirSync, writeFileSync, unlinkSync } from 'fs'
-import { join } from 'path'
+import { join, basename } from 'path'
 import * as electron from 'electron'
 import * as cheerio from 'cheerio'
 import iconv from 'iconv-lite'
@@ -48,6 +48,135 @@ function saveDisabledSourcesToDisk() {
 
 // 初始化时从本地存储加载已停用书源 ID 集合
 loadDisabledSourcesFromDisk()
+
+// ===== A1: 书源校验状态本地持久化 (source_check_status.json) =====
+export const sourceCheckStatusMap = new Map()
+
+function getSourceCheckStatusFilePath() {
+  return join(getPortableDataDir(), 'source_check_status.json')
+}
+
+function loadSourceCheckStatusFromDisk() {
+  try {
+    const p = getSourceCheckStatusFilePath()
+    if (existsSync(p)) {
+      const parsed = JSON.parse(readFileSync(p, 'utf-8'))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (v && typeof v === 'object') {
+            sourceCheckStatusMap.set(k, v)
+          }
+        }
+      }
+    }
+  } catch (_) {}
+}
+
+loadSourceCheckStatusFromDisk()
+
+let saveCheckStatusTimer = null
+export function flushSourceCheckStatus() {
+  if (saveCheckStatusTimer) {
+    clearTimeout(saveCheckStatusTimer)
+    saveCheckStatusTimer = null
+  }
+  try {
+    const obj = Object.fromEntries(sourceCheckStatusMap.entries())
+    writeFileSync(getSourceCheckStatusFilePath(), JSON.stringify(obj, null, 2), 'utf-8')
+    return { success: true, count: sourceCheckStatusMap.size }
+  } catch (err) {
+    return { success: false, error: err.message }
+  }
+}
+
+function scheduleSaveSourceCheckStatus() {
+  if (saveCheckStatusTimer) return
+  saveCheckStatusTimer = setTimeout(() => {
+    saveCheckStatusTimer = null
+    flushSourceCheckStatus()
+  }, 1500)
+}
+
+export function getSourceCheckStatusMap() {
+  return Object.fromEntries(sourceCheckStatusMap.entries())
+}
+
+export function clearSourceCheckStatus(ids = null) {
+  if (ids === null || ids === undefined) {
+    sourceCheckStatusMap.clear()
+    return flushSourceCheckStatus()
+  }
+  const idList = Array.isArray(ids) ? ids : [ids]
+  let changed = false
+  for (const id of idList) {
+    if (id && sourceCheckStatusMap.delete(id)) {
+      changed = true
+    }
+  }
+  if (changed) {
+    return flushSourceCheckStatus()
+  }
+  return { success: true, count: sourceCheckStatusMap.size }
+}
+
+// ===== A3: 单一数据源书源健康度与测速记录 (source_health.json) =====
+export const sourceHealthMap = new Map()
+
+function getSourceHealthFilePath() {
+  return join(getPortableDataDir(), 'source_health.json')
+}
+
+function loadSourceHealthFromDisk() {
+  try {
+    const p = getSourceHealthFilePath()
+    if (existsSync(p)) {
+      const data = JSON.parse(readFileSync(p, 'utf-8'))
+      if (typeof data === 'object' && data !== null && !Array.isArray(data)) {
+        for (const [k, v] of Object.entries(data)) {
+          sourceHealthMap.set(k, v)
+        }
+      }
+    }
+  } catch (_) {}
+}
+
+loadSourceHealthFromDisk()
+
+let saveHealthTimer = null
+export function scheduleSaveSourceHealth() {
+  if (saveHealthTimer) return
+  saveHealthTimer = setTimeout(() => {
+    saveHealthTimer = null
+    try {
+      const obj = Object.fromEntries(sourceHealthMap.entries())
+      writeFileSync(getSourceHealthFilePath(), JSON.stringify(obj, null, 2), 'utf-8')
+    } catch (_) {}
+  }, 2500)
+}
+
+export function recordSourceHealth(sourceId, isSuccess, latencyMs = 2000) {
+  if (!sourceId) return
+  const prev = sourceHealthMap.get(sourceId) || { okCount: 0, failCount: 0, avgLatencyMs: 2500, lastUpdatedAt: 0 }
+  if (isSuccess) {
+    const nextOk = prev.okCount + 1
+    const nextAvg = prev.okCount === 0
+      ? latencyMs
+      : Math.round(prev.avgLatencyMs * 0.6 + latencyMs * 0.4)
+    sourceHealthMap.set(sourceId, {
+      okCount: nextOk,
+      failCount: 0,
+      avgLatencyMs: nextAvg,
+      lastUpdatedAt: Date.now()
+    })
+  } else {
+    sourceHealthMap.set(sourceId, {
+      ...prev,
+      failCount: prev.failCount + 1,
+      lastUpdatedAt: Date.now()
+    })
+  }
+  scheduleSaveSourceHealth()
+}
 
 // 用户自定义书源目录 (软件本体/data/custom_rules)
 function getCustomRulesDir() {
@@ -235,7 +364,7 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
     : { keyword: typeof optionsOrKeyword === 'string' ? optionsOrKeyword : '我的' }
 
   const runId = options.runId ?? null
-  const exactId = Boolean(options.exactId)
+  const exactId = options.exactId !== false
   const hasRunId = runId !== null && runId !== undefined && runId !== ''
 
   let signal = options.signal || null
@@ -294,6 +423,99 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
   const startTime = Date.now()
   const deadline = startTime + timeoutSeconds * 1000
   const stageTimeoutSec = Math.min(10, Math.max(3, Math.round(timeoutSeconds / 4)))
+
+  let searchFallbackUsed = false
+  let detailFallbackUsed = false
+  let tocFallbackUsed = false
+  let contentFallbackUsed = false
+
+  const fetchSourcePage = (targetUrl) => {
+    if (typeof source._request === 'function') {
+      return source._request(targetUrl, '', { signal })
+    }
+    return fetchWithRetry(targetUrl, { signal }, 1, 4500)
+  }
+
+  const finalizeResult = (payload) => {
+    const durationMs = Math.max(0, Date.now() - startTime)
+    resultDetails.durationMs = durationMs
+
+    if (payload.aborted) {
+      return payload
+    }
+
+    if (payload.success) {
+      const connectOnly = Boolean(
+        resultDetails.isConnectedAlive ||
+        searchFallbackUsed ||
+        detailFallbackUsed ||
+        tocFallbackUsed ||
+        contentFallbackUsed
+      )
+      const status = connectOnly ? 'connect_only' : 'valid'
+
+      sourceCheckStatusMap.set(source.id, {
+        status,
+        connectOnly,
+        failedStage: null,
+        error: connectOnly ? (resultDetails.statusMessage || '仅首页连通，规则待核') : null,
+        durationMs,
+        checkedAt: Date.now()
+      })
+      scheduleSaveSourceCheckStatus()
+
+      if (!connectOnly) {
+        source.respondTime = durationMs
+        if (source.rule) {
+          source.rule.respondTime = durationMs
+          if (source.rule.rawLegadoRule) {
+            source.rule.rawLegadoRule.respondTime = durationMs
+          }
+        }
+        if (source.rawLegadoRule) {
+          source.rawLegadoRule.respondTime = durationMs
+        }
+        recordSourceHealth(source.id, true, durationMs)
+      }
+
+      return {
+        ...payload,
+        status,
+        connectOnly,
+        searchFallbackUsed,
+        detailFallbackUsed,
+        tocFallbackUsed,
+        contentFallbackUsed,
+        durationMs
+      }
+    }
+
+    const failedStage = payload.failedStage || 'unknown'
+    const errorMsg = payload.error || '校验失败'
+    sourceCheckStatusMap.set(source.id, {
+      status: 'invalid',
+      connectOnly: false,
+      failedStage,
+      error: errorMsg,
+      durationMs,
+      checkedAt: Date.now()
+    })
+    scheduleSaveSourceCheckStatus()
+    recordSourceHealth(source.id, false)
+
+    return {
+      sourceId: source.id,
+      sourceName: source.name,
+      ...payload,
+      status: 'invalid',
+      connectOnly: false,
+      searchFallbackUsed,
+      detailFallbackUsed,
+      tocFallbackUsed,
+      contentFallbackUsed,
+      durationMs
+    }
+  }
 
   // 包装超时执行函数（统一全局截止时间 + AbortSignal 联动 + 定时器清理）
   const runWithTimeout = (promise, maxSec, stageName) => {
@@ -374,7 +596,7 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
         if (!kw) continue
         if (isAborted()) return abortedResult()
         if (Date.now() >= deadline) {
-          return { success: false, failedStage: 'search', error: `搜索阶段请求超时 (已达总超时上限 ${timeoutSeconds}秒)` }
+          return finalizeResult({ success: false, failedStage: 'search', error: `搜索阶段请求超时 (已达总超时上限 ${timeoutSeconds}秒)` })
         }
         try {
           const res = await runWithTimeout(source.search(kw, { signal }), stageTimeoutSec, '搜索')
@@ -418,7 +640,7 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
         try {
           const testPingUrl = source.baseUrl || source.rule?.url || ''
           if (testPingUrl && testPingUrl.startsWith('http')) {
-            const pingHtml = await runWithTimeout(source._request(testPingUrl, '', { signal }), 4, '连通性')
+            const pingHtml = await runWithTimeout(fetchSourcePage(testPingUrl), 4, '连通性')
             if (isAborted()) return abortedResult()
             if (isHealthyNovelHtml(pingHtml)) {
               isAlive = true
@@ -432,12 +654,13 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
         if (isAlive) {
           resultDetails.passedStages.push('search')
           resultDetails.isConnectedAlive = true
+          searchFallbackUsed = true
           resultDetails.statusMessage = '站点在线且响应正常（站内暂无该关键词藏书）'
         } else {
-          return { success: false, failedStage: 'search', error: pingErr ? `站点无法连接: ${pingErr.message}` : '未搜到图书且目标站点无法连通或涉嫌恶意挂马劫持' }
+          return finalizeResult({ success: false, failedStage: 'search', error: pingErr ? `站点无法连接: ${pingErr.message}` : '未搜到图书且目标站点无法连通或涉嫌恶意挂马劫持' })
         }
       } else {
-        return { success: false, failedStage: 'search', error: '站点网络无法连接或请求超时' }
+        return finalizeResult({ success: false, failedStage: 'search', error: '站点网络无法连接或请求超时' })
       }
     }
 
@@ -454,10 +677,10 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
             targetExplore = `${source.baseUrl.replace(/\/+$/, '')}/${targetExplore.replace(/^\/+/, '')}`
           }
           if (targetExplore.startsWith('http')) {
-            const expHtml = await runWithTimeout(source._request(targetExplore, '', { signal }), timeoutSeconds, '发现')
+            const expHtml = await runWithTimeout(fetchSourcePage(targetExplore), timeoutSeconds, '发现')
             if (isAborted()) return abortedResult()
             if (!expHtml || expHtml.length < 50 || isRiskOrBlocked(expHtml)) {
-              return { success: false, failedStage: 'explore', error: '发现页响应无效或被拦截' }
+              return finalizeResult({ success: false, failedStage: 'explore', error: '发现页响应无效或被拦截' })
             }
             resultDetails.passedStages.push('explore')
           } else {
@@ -465,7 +688,7 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
           }
         } catch (expErr) {
           if (isAborted() || expErr?.name === 'AbortError') return abortedResult()
-          return { success: false, failedStage: 'explore', error: `发现页测试失败: ${expErr.message}` }
+          return finalizeResult({ success: false, failedStage: 'explore', error: `发现页测试失败: ${expErr.message}` })
         }
       } else {
         resultDetails.passedStages.push('explore')
@@ -485,25 +708,33 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
       if (isAborted()) return abortedResult()
       if (firstBook && firstBook.url) {
         try {
-          const detailHtml = await runWithTimeout(source._request(firstBook.url, '', { signal }), timeoutSeconds, '详情')
+          const detailHtml = await runWithTimeout(fetchSourcePage(firstBook.url), timeoutSeconds, '详情')
           if (isAborted()) return abortedResult()
           if (!detailHtml || detailHtml.length < 30 || isRiskOrBlocked(detailHtml)) {
             if (!resultDetails.isConnectedAlive) {
-              return { success: false, failedStage: 'detail', error: '书籍详情页被拦截或无法访问' }
+              return finalizeResult({ success: false, failedStage: 'detail', error: '书籍详情页被拦截或无法访问' })
             }
+            detailFallbackUsed = true
+            resultDetails.passedStages.push('detail')
           } else {
+            if (validBooks.length === 0 && resultDetails.isConnectedAlive) {
+              detailFallbackUsed = true
+            }
             resultDetails.passedStages.push('detail')
           }
         } catch (detErr) {
           if (isAborted() || detErr?.name === 'AbortError') return abortedResult()
           if (!resultDetails.isConnectedAlive) {
-            return { success: false, failedStage: 'detail', error: `书籍详情页请求失败: ${detErr.message}` }
+            return finalizeResult({ success: false, failedStage: 'detail', error: `书籍详情页请求失败: ${detErr.message}` })
           }
+          detailFallbackUsed = true
+          resultDetails.passedStages.push('detail')
         }
       } else if (resultDetails.isConnectedAlive) {
+        detailFallbackUsed = true
         resultDetails.passedStages.push('detail')
       } else {
-        return { success: false, failedStage: 'detail', error: '无有效书籍可供详情测试' }
+        return finalizeResult({ success: false, failedStage: 'detail', error: '无有效书籍可供详情测试' })
       }
     }
 
@@ -540,16 +771,21 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
 
         if (tocResult && Array.isArray(tocResult.chapters) && tocResult.chapters.length > 0) {
           resultDetails.chapterCount = tocResult.chapters.length
+          if (validBooks.length === 0 && resultDetails.isConnectedAlive) {
+            tocFallbackUsed = true
+          }
           resultDetails.passedStages.push('toc')
         } else if (!resultDetails.isConnectedAlive) {
-          return { success: false, failedStage: 'toc', error: lastTocErr ? `目录解析失败: ${lastTocErr.message}` : '提取到的目录章节列表为空' }
+          return finalizeResult({ success: false, failedStage: 'toc', error: lastTocErr ? `目录解析失败: ${lastTocErr.message}` : '提取到的目录章节列表为空' })
         } else {
+          tocFallbackUsed = true
           resultDetails.passedStages.push('toc')
         }
       } else if (resultDetails.isConnectedAlive) {
+        tocFallbackUsed = true
         resultDetails.passedStages.push('toc')
       } else {
-        return { success: false, failedStage: 'toc', error: '无有效书籍可供目录测试' }
+        return finalizeResult({ success: false, failedStage: 'toc', error: '无有效书籍可供目录测试' })
       }
     }
 
@@ -587,7 +823,6 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
             if (isAborted()) return abortedResult()
             if (content && content.length > 20 && !isRiskOrBlocked(content) && !content.includes('【获取') && !content.includes('【正文内容为空')) {
               resultDetails.contentLength = content.length
-              resultDetails.passedStages.push('content')
               contentSuccess = true
               break
             }
@@ -598,27 +833,31 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
         }
 
         if (contentSuccess) {
+          if (validBooks.length === 0 && resultDetails.isConnectedAlive) {
+            contentFallbackUsed = true
+          }
           resultDetails.passedStages.push('content')
         } else if (!resultDetails.isConnectedAlive) {
-          return { success: false, failedStage: 'content', error: lastContentErr ? `正文抓取失败: ${lastContentErr.message}` : '正文内容为空、字数过短或被反爬拦截' }
+          return finalizeResult({ success: false, failedStage: 'content', error: lastContentErr ? `正文抓取失败: ${lastContentErr.message}` : '正文内容为空、字数过短或被反爬拦截' })
         } else {
+          contentFallbackUsed = true
           resultDetails.passedStages.push('content')
         }
       } else if (resultDetails.isConnectedAlive) {
+        contentFallbackUsed = true
         resultDetails.passedStages.push('content')
       } else {
-        return { success: false, failedStage: 'content', error: '无法获取有效章节链接以测试正文' }
+        return finalizeResult({ success: false, failedStage: 'content', error: '无法获取有效章节链接以测试正文' })
       }
     }
 
     if (isAborted()) return abortedResult()
 
-    resultDetails.durationMs = Date.now() - startTime
-    return {
+    return finalizeResult({
       success: true,
       results: validBooks,
       ...resultDetails
-    }
+    })
   } catch (err) {
     if (isAborted() || err?.name === 'AbortError') {
       return abortedResult()
@@ -626,31 +865,15 @@ export async function testSingleSource(sourceId, optionsOrKeyword = '我的') {
     const msg = err.message || ''
     const failedStage = err.failedStage || 'unknown'
     if (isRiskOrBlocked(msg)) {
-      return { success: false, failedStage, error: `被反爬/安全拦截: ${msg}` }
+      return finalizeResult({ success: false, failedStage, error: `被反爬/安全拦截: ${msg}` })
     }
-    return { success: false, failedStage, error: `测试失败: ${msg}` }
+    return finalizeResult({ success: false, failedStage, error: `测试失败: ${msg}` })
   }
-}
-
-/**
- * 读取本地持久化的书源健康度与测速记录
- */
-function getLocalSourceHealthMap() {
-  try {
-    const healthFile = join(getPortableDataDir(), 'source_health.json')
-    if (existsSync(healthFile)) {
-      const parsed = JSON.parse(readFileSync(healthFile, 'utf-8'))
-      if (parsed && typeof parsed === 'object') {
-        return new Map(Object.entries(parsed))
-      }
-    }
-  } catch (_) {}
-  return new Map()
 }
 
 const SEARCH_PRIORITY_SOURCE_IDS = new Set(['fast_search', 'fastSearch', 'super_source', 'superSource', 'biquge', 'dingdian', 'qimao'])
 
-function getSourceSearchPriorityScore(src, healthMap) {
+function getSourceSearchPriorityScore(src, healthMap = sourceHealthMap) {
   let score = 0
   const id = src?.id || ''
   const name = src?.name || ''
@@ -706,7 +929,7 @@ export async function searchNovels(keyword, sourceId = null, onPartialResult = n
   if (sources.length === 0) return []
 
   // 1. 优质源排头加权排序，确保头批 Worker 处理最快最稳的头部书源
-  const healthMap = getLocalSourceHealthMap()
+  const healthMap = sourceHealthMap
   const sortedSources = isDirectSingleSearch
     ? sources
     : [...sources].sort((a, b) => getSourceSearchPriorityScore(b, healthMap) - getSourceSearchPriorityScore(a, healthMap))
@@ -805,18 +1028,22 @@ export function getAllSourcesDetail() {
   return list.map(s => {
     const isCustom = customIdSet.has(s.id)
     const isHardcoded = hardcodedIdSet.has(s.id)
+    const rawLegado = s.rawLegadoRule || s.rule?.rawLegadoRule || null
+    const respondTime = s.respondTime ?? s.rule?.respondTime ?? rawLegado?.respondTime ?? null
     return {
       id: s.id,
       name: s.name,
       baseUrl: s.baseUrl || s.rule?.url || '',
-      enabled: s.enabled !== false,
+      enabled: s.enabled !== false && !disabledSourceIds.has(s.id),
       type: isHardcoded ? 'builtin' : (isCustom ? 'custom' : 'rule'),
+      _customFileName: s._customFileName || null,
+      respondTime,
       rule: s.rule || {
         name: s.name,
         url: s.baseUrl,
         search: { url: s.baseUrl }
       },
-      rawLegadoRule: s.rawLegadoRule || s.rule?.rawLegadoRule || null,
+      rawLegadoRule: rawLegado,
       isCustom,
       isBuiltin: isHardcoded
     }
@@ -827,7 +1054,7 @@ export function getAllSourcesDetail() {
  * 切换书源启用状态（自动同步本地持久化存储）
  */
 export function toggleSourceEnabled(id, enabled) {
-  const target = getSourceById(id)
+  const target = getSourceById(id, true)
   if (target) {
     target.enabled = enabled
     if (enabled) {
@@ -847,7 +1074,7 @@ export function batchToggleSources(ids, enabled) {
   if (!Array.isArray(ids) || ids.length === 0) return { success: true, count: 0 }
   let count = 0
   for (const id of ids) {
-    const target = getSourceById(id)
+    const target = getSourceById(id, true)
     if (target) {
       target.enabled = enabled
       if (enabled) {
@@ -863,19 +1090,218 @@ export function batchToggleSources(ids, enabled) {
 }
 
 /**
- * 保存或修改书源
+ * 将 %s 搜索占位符转回阅读 3.0 标准的 {{key}}
+ */
+function toLegadoKeyTemplate(str) {
+  if (!str) return ''
+  return String(str).replace(/\{\{\s*(?:key|keyword|searchkey)\s*\}\}|\{\s*(?:key|keyword)\s*\}|%s/gi, '{{key}}')
+}
+
+/**
+ * 保存或修改书源（B1：内置核心源另存副本防覆写；自定义源保留原 id/_customFileName 并无损增量同步 rawLegadoRule）
  */
 export function saveOrUpdateSource(ruleObj) {
   try {
-    if (!ruleObj.name || !ruleObj.url) {
+    if (!ruleObj || !ruleObj.name || !ruleObj.url) {
       return { success: false, error: '书源名称和主站网址不能为空' }
     }
     const dir = getCustomRulesDir()
-    const safeId = ruleObj.id || ruleObj.url.replace(/https?:\/\//, '').replace(/[^a-zA-Z0-9]/g, '_')
-    const fileName = `custom_rule_${safeId}.json`
-    writeFileSync(join(dir, fileName), JSON.stringify(ruleObj, null, 2), 'utf-8')
+    const isBuiltinTarget = Boolean(
+      ruleObj.isBuiltin === true ||
+      (ruleObj.id && HARDCODED_SOURCES.some(h => h.id === ruleObj.id))
+    )
+
+    // 1. 内置核心源（fast_search / super_source）绝不覆盖原生引擎，自动生成独立自定义副本 ID
+    if (isBuiltinTarget) {
+      const safeBase = String(ruleObj.url || ruleObj.name)
+        .replace(/https?:\/\//i, '')
+        .replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '_')
+        .replace(/__+/g, '_')
+        .replace(/^_|_$/g, '')
+        .slice(0, 24) || 'copy'
+      const copyId = `custom_${ruleObj.id || 'builtin'}_${safeBase}_${Date.now().toString(36)}`
+      const copyRule = {
+        ...JSON.parse(JSON.stringify(ruleObj)),
+        id: copyId,
+        isBuiltin: false
+      }
+      delete copyRule._customFileName
+      const fileName = `custom_rule_${copyId}.json`
+      writeFileSync(join(dir, fileName), JSON.stringify(copyRule, null, 2), 'utf-8')
+      loadCustomSources()
+      return { success: true, id: copyId, isCopy: true }
+    }
+
+    // 2. 非内置源：优先精确匹配现有源以无损保留高级字段与原文件名
+    const existingSrc = ruleObj.id ? getSourceById(ruleObj.id, true) : null
+    const targetId = ruleObj.id || String(ruleObj.url).replace(/https?:\/\//i, '').replace(/[^a-zA-Z0-9]/g, '_')
+    const prevRule = existingSrc?.rule ? JSON.parse(JSON.stringify(existingSrc.rule)) : {}
+
+    const rawFileName = ruleObj._customFileName || existingSrc?._customFileName || null
+    const safeFileName = rawFileName
+      ? basename(String(rawFileName))
+      : `custom_rule_${String(targetId).replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]/g, '_')}.json`
+
+    // 合并内部标准化规则，保留未在界面修改的扩展字段（bookInfo / search.data / cookies / nextPage 等）
+    const mergedRule = {
+      ...prevRule,
+      ...ruleObj,
+      id: targetId,
+      search: {
+        ...(prevRule.search || {}),
+        ...(ruleObj.search || {})
+      },
+      bookInfo: {
+        ...(prevRule.bookInfo || {}),
+        ...(ruleObj.bookInfo || {})
+      },
+      toc: {
+        ...(prevRule.toc || {}),
+        ...(ruleObj.toc || {})
+      },
+      chapter: {
+        ...(prevRule.chapter || {}),
+        ...(ruleObj.chapter || {})
+      }
+    }
+    delete mergedRule._customFileName
+    delete mergedRule.isBuiltin
+
+    const prevRespondTime = existingSrc?.respondTime ?? prevRule.respondTime
+    if (prevRespondTime != null && mergedRule.respondTime == null) {
+      mergedRule.respondTime = prevRespondTime
+    }
+
+    // 3. 增量无损同步 rawLegadoRule（仅更新实际发生变更的字段，完整保留 ruleExplore / ruleBookInfo / header / @js:）
+    const baseRawLegado = existingSrc?.rawLegadoRule || existingSrc?.rule?.rawLegadoRule || ruleObj.rawLegadoRule || null
+    if (baseRawLegado && typeof baseRawLegado === 'object') {
+      const syncedRaw = JSON.parse(JSON.stringify(baseRawLegado))
+      if (ruleObj.name && (ruleObj.name !== prevRule.name || !syncedRaw.bookSourceName)) {
+        syncedRaw.bookSourceName = ruleObj.name
+      }
+      if (ruleObj.url) {
+        syncedRaw.bookSourceUrl = ruleObj.url
+      }
+
+      const newSearchUrl = ruleObj.search?.url !== undefined ? String(ruleObj.search.url).trim() : undefined
+      const oldSearchUrl = prevRule.search?.url !== undefined ? String(prevRule.search.url).trim() : undefined
+      const newMethod = ruleObj.search?.method ? String(ruleObj.search.method).toUpperCase() : undefined
+      const oldMethod = prevRule.search?.method ? String(prevRule.search.method).toUpperCase() : undefined
+      const newEnc = ruleObj.encoding ? String(ruleObj.encoding).toLowerCase() : undefined
+      const oldEnc = prevRule.encoding ? String(prevRule.encoding).toLowerCase() : undefined
+
+      const urlChanged = newSearchUrl !== undefined && newSearchUrl !== (oldSearchUrl || '')
+      const methodChanged = newMethod !== undefined && newMethod !== (oldMethod || 'GET')
+      const encChanged = newEnc !== undefined && newEnc !== (oldEnc || 'utf-8')
+
+      if (urlChanged || methodChanged || encChanged) {
+        const origRawSearchUrl = String(syncedRaw.searchUrl || '')
+        let origUrlPart = origRawSearchUrl
+        let origOption = null
+        if (origRawSearchUrl.includes(',{')) {
+          const lastIdx = origRawSearchUrl.lastIndexOf(',{')
+          const optCandidate = origRawSearchUrl.slice(lastIdx + 1).trim()
+          try {
+            const parsedOpt = JSON.parse(optCandidate)
+            if (parsedOpt && typeof parsedOpt === 'object') {
+              origUrlPart = origRawSearchUrl.slice(0, lastIdx).trim()
+              origOption = parsedOpt
+            }
+          } catch (_) {}
+        }
+
+        const finalUrlPart = urlChanged ? toLegadoKeyTemplate(newSearchUrl) : origUrlPart
+        if (finalUrlPart) {
+          const effectiveMethod = newMethod || oldMethod || (origOption?.method ? String(origOption.method).toUpperCase() : 'GET')
+          const effectiveEnc = newEnc || oldEnc || (origOption?.charset ? String(origOption.charset).toLowerCase() : 'utf-8')
+          if (origOption) {
+            const nextOpt = { ...origOption }
+            if (methodChanged) {
+              if (effectiveMethod === 'POST') nextOpt.method = 'POST'
+              else delete nextOpt.method
+            }
+            if (encChanged) {
+              if (effectiveEnc === 'gbk' || effectiveEnc === 'gb2312') nextOpt.charset = 'gbk'
+              else delete nextOpt.charset
+            }
+            syncedRaw.searchUrl = Object.keys(nextOpt).length > 0
+              ? `${finalUrlPart},${JSON.stringify(nextOpt)}`
+              : finalUrlPart
+          } else {
+            const nextOpt = {}
+            if (effectiveMethod === 'POST') nextOpt.method = 'POST'
+            if (effectiveEnc === 'gbk' || effectiveEnc === 'gb2312') nextOpt.charset = 'gbk'
+            syncedRaw.searchUrl = Object.keys(nextOpt).length > 0
+              ? `${finalUrlPart},${JSON.stringify(nextOpt)}`
+              : finalUrlPart
+          }
+        }
+      }
+
+      if (ruleObj.search?.result !== undefined && ruleObj.search.result !== (prevRule.search?.result || '')) {
+        syncedRaw.ruleSearch = { ...(syncedRaw.ruleSearch || {}), bookList: ruleObj.search.result }
+      }
+      if (ruleObj.search?.bookName !== undefined && ruleObj.search.bookName !== (prevRule.search?.bookName || '')) {
+        syncedRaw.ruleSearch = { ...(syncedRaw.ruleSearch || {}), name: ruleObj.search.bookName }
+      }
+      if (ruleObj.search?.author !== undefined && ruleObj.search.author !== (prevRule.search?.author || '')) {
+        syncedRaw.ruleSearch = { ...(syncedRaw.ruleSearch || {}), author: ruleObj.search.author }
+      }
+      if (ruleObj.toc?.item !== undefined && ruleObj.toc.item !== (prevRule.toc?.item || '')) {
+        syncedRaw.ruleToc = { ...(syncedRaw.ruleToc || {}), chapterList: ruleObj.toc.item }
+      }
+      if (ruleObj.chapter?.content !== undefined && ruleObj.chapter.content !== (prevRule.chapter?.content || '')) {
+        syncedRaw.ruleContent = { ...(syncedRaw.ruleContent || {}), content: ruleObj.chapter.content }
+      }
+      if (ruleObj.chapter?.filterTxt !== undefined && ruleObj.chapter.filterTxt !== (prevRule.chapter?.filterTxt || '')) {
+        syncedRaw.ruleContent = syncedRaw.ruleContent || {}
+        const cleanedFilter = String(ruleObj.chapter.filterTxt || '').trim().replace(/^#+/, '').trim()
+        if (cleanedFilter) {
+          syncedRaw.ruleContent.replaceRegex = `##${cleanedFilter}`
+        } else {
+          delete syncedRaw.ruleContent.replaceRegex
+        }
+      }
+
+      if (mergedRule.respondTime != null) {
+        syncedRaw.respondTime = mergedRule.respondTime
+      }
+      syncedRaw.lastUpdateTime = Date.now()
+      mergedRule.rawLegadoRule = syncedRaw
+    }
+
+    // 4. 若原文件为多规则数组，定向替换对应 id 条目而不覆盖其余规则
+    const filePath = join(dir, safeFileName)
+    let payloadToWrite = mergedRule
+    if (existsSync(filePath)) {
+      try {
+        const existingContent = JSON.parse(readFileSync(filePath, 'utf-8'))
+        if (Array.isArray(existingContent)) {
+          const matchIdx = existingContent.findIndex(item => {
+            if (!item || typeof item !== 'object') return false
+            if (item.id && item.id === targetId) return true
+            try {
+              return new RuleSource(item).id === targetId
+            } catch (_) {
+              return false
+            }
+          })
+          if (matchIdx !== -1) {
+            existingContent[matchIdx] = mergedRule
+          } else {
+            existingContent.push(mergedRule)
+          }
+          payloadToWrite = existingContent
+        }
+      } catch (_) {}
+    }
+
+    writeFileSync(filePath, JSON.stringify(payloadToWrite, null, 2), 'utf-8')
+    if (deletedSourceIds.has(targetId)) {
+      deletedSourceIds.delete(targetId)
+    }
     loadCustomSources()
-    return { success: true, id: safeId }
+    return { success: true, id: targetId }
   } catch (err) {
     return { success: false, error: err.message }
   }
@@ -919,10 +1345,11 @@ export function deleteSource(idOrIds) {
       }
     }
 
-    // 4. 彻底刷新内存中的书源
+    // 4. 彻底刷新内存中的书源并清理校验持久化状态
     loadCustomSources()
     CUSTOM_SOURCES = CUSTOM_SOURCES.filter(s => !deletedSourceIds.has(s.id))
     RULE_SOURCES = RULE_SOURCES.filter(s => !deletedSourceIds.has(s.id))
+    clearSourceCheckStatus(ids.filter(Boolean))
 
     return { success: true, count: ids.length }
   } catch (err) {
@@ -955,6 +1382,7 @@ export function clearAllSources() {
     }
     CUSTOM_SOURCES = []
     RULE_SOURCES = []
+    clearSourceCheckStatus(null)
 
     return { success: true }
   } catch (err) {
@@ -967,6 +1395,7 @@ export function clearAllSources() {
  */
 export function resetDefaultSources() {
   cancelBatchTests()
+  clearSourceCheckStatus(null)
   return clearAllSources()
 }
 
@@ -976,7 +1405,13 @@ export function resetDefaultSources() {
 export function convertToLegado3Format(sourceDetail) {
   if (!sourceDetail) return null
 
-  // 1. 核心无损还原：若原本就是从阅读 3.0 导入的原生书源，进行 100% 规则无损输出！
+  const measuredRespondTime =
+    sourceDetail.respondTime ??
+    sourceDetail.rule?.respondTime ??
+    sourceHealthMap.get(sourceDetail.id)?.avgLatencyMs ??
+    null
+
+  // 1. 核心无损还原：若原本就是从阅读 3.0 导入的原生书源，进行 100% 规则无损输出并同步最新域名与测速！
   const rawLegado = sourceDetail.rawLegadoRule || sourceDetail.rule?.rawLegadoRule
   if (rawLegado && typeof rawLegado === 'object' && (rawLegado.bookSourceUrl || rawLegado.ruleSearch || rawLegado.ruleToc)) {
     const cloned = JSON.parse(JSON.stringify(rawLegado))
@@ -985,7 +1420,96 @@ export function convertToLegado3Format(sourceDetail) {
     if (sourceDetail.name && sourceDetail.name !== cloned.bookSourceName) {
       cloned.bookSourceName = sourceDetail.name
     }
+    const latestUrl = (sourceDetail.baseUrl || sourceDetail.rule?.url || '').trim().replace(/\/+$/, '')
+    if (latestUrl) {
+      cloned.bookSourceUrl = latestUrl
+    }
+    if (typeof measuredRespondTime === 'number' && measuredRespondTime > 0) {
+      cloned.respondTime = measuredRespondTime
+    }
     return cloned
+  }
+
+  // 2. 内置核心引擎书源映射为对应主力站真实可用的标准阅读 3.0 规则
+  const defaultHeaderObj = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
+  }
+  if (sourceDetail.id === 'fast_search' || sourceDetail.id === 'fastSearch') {
+    return {
+      bookSourceComment: '由聚合快搜核心源导出，已映射为主力站节点 (biqg.cc)，完全适配阅读 3.0 (Legado)',
+      bookSourceGroup: '核心书源',
+      bookSourceName: sourceDetail.name || '聚合快搜',
+      bookSourceType: 0,
+      bookSourceUrl: 'https://www.biqg.cc',
+      customOrder: 0,
+      enabled: sourceDetail.enabled !== false,
+      enabledCookieJar: false,
+      header: JSON.stringify(defaultHeaderObj),
+      lastUpdateTime: Date.now(),
+      respondTime: (typeof measuredRespondTime === 'number' && measuredRespondTime > 0) ? measuredRespondTime : 180,
+      searchUrl: 'https://www.biqg.cc/s?q={{key}}',
+      ruleSearch: {
+        bookList: '.bookbox||.book-item||.search-item||div.item',
+        name: '.bookname a@text||h4 a@text||.title a@text||a@text',
+        author: '.author@text||.author-name@text',
+        bookUrl: '.bookname a@href||h4 a@href||.title a@href||a@href',
+        lastChapter: '.update a@text||.latest a@text',
+        coverUrl: 'img@src'
+      },
+      ruleBookInfo: {
+        name: '#info h1@text||h1@text||.book-title@text',
+        author: '#info p@text||.author@text',
+        intro: '#intro@text||.intro@text',
+        coverUrl: '#fmimg img@src||.cover img@src||img.book-cover@src'
+      },
+      ruleToc: {
+        chapterList: '#list a||.listmain a||dl dd a||ul.chapters a',
+        chapterName: 'text',
+        chapterUrl: 'href'
+      },
+      ruleContent: {
+        content: '#content||#chaptercontent||.read-content||#txtContent||#htmlContent||#booktxt||div.showtxt||#nr1||#nr||article'
+      }
+    }
+  }
+
+  if (sourceDetail.id === 'super_source' || sourceDetail.id === 'superSource') {
+    return {
+      bookSourceComment: '由超级书源核心源导出，已映射为主力站节点 (bqgka.com)，完全适配阅读 3.0 (Legado)',
+      bookSourceGroup: '核心书源',
+      bookSourceName: sourceDetail.name || '超级书源',
+      bookSourceType: 0,
+      bookSourceUrl: 'https://www.bqgka.com',
+      customOrder: 0,
+      enabled: sourceDetail.enabled !== false,
+      enabledCookieJar: false,
+      header: JSON.stringify(defaultHeaderObj),
+      lastUpdateTime: Date.now(),
+      respondTime: (typeof measuredRespondTime === 'number' && measuredRespondTime > 0) ? measuredRespondTime : 180,
+      searchUrl: 'https://www.bqgka.com/site/search?searchkey={{key}}',
+      ruleSearch: {
+        bookList: '.bookbox||.book-item||.result-item||tr',
+        name: '.bookname a@text||h4 a@text||.title a@text||td:nth-child(1) a@text||a@text',
+        author: '.author@text||td:nth-child(3)@text',
+        bookUrl: '.bookname a@href||h4 a@href||.title a@href||td:nth-child(1) a@href||a@href',
+        lastChapter: '.update a@text||td:nth-child(2) a@text',
+        coverUrl: 'img@src'
+      },
+      ruleBookInfo: {
+        name: '#info h1@text||h1@text||.book-title@text',
+        author: '#info p@text||.author@text',
+        intro: '#intro@text||.intro@text',
+        coverUrl: '#fmimg img@src||.cover img@src||img.book-cover@src'
+      },
+      ruleToc: {
+        chapterList: '#list a||.listmain a||dl dd a||ul.chapters a',
+        chapterName: 'text',
+        chapterUrl: 'href'
+      },
+      ruleContent: {
+        content: '#content||#chaptercontent||.read-content||#txtContent||#htmlContent||#booktxt||div.showtxt||#nr1||#nr||article'
+      }
+    }
   }
 
   const rule = sourceDetail.rule || sourceDetail
@@ -1044,11 +1568,18 @@ export function convertToLegado3Format(sourceDetail) {
 
   const setRuleSuffix = (selector, suffix) => {
     if (!selector) return ''
-    const trimmed = selector.trim()
+    const trimmed = String(selector).trim()
     if (!trimmed) return ''
-    // 支持逗号分隔的多个选择器分别附加/替换后缀
-    if (trimmed.includes(',')) {
-      return trimmed.split(',').map(s => setRuleSuffix(s.trim(), suffix)).filter(Boolean).join(', ')
+    if (trimmed.startsWith('@js:') || trimmed.startsWith('<js>') || trimmed.startsWith('$.')) {
+      return trimmed
+    }
+    // 支持逗号或 || 分隔的多个选择器分别附加/替换后缀，统一采用 Legado || 运算符合并
+    if (trimmed.includes(',') || trimmed.includes('||')) {
+      return trimmed
+        .split(/\s*(?:\|\||,)\s*/)
+        .map(s => setRuleSuffix(s.trim(), suffix))
+        .filter(Boolean)
+        .join('||')
     }
     // 如果选择器本身已带有 @xxx（如 @text），必须将其替换为目标属性 @suffix（如 @href）
     if (trimmed.includes('@')) {
@@ -1173,9 +1704,13 @@ export function convertToLegado3Format(sourceDetail) {
     }
   } else {
     // 2. 常规 HTML 站点构造 Legado ruleSearch
+    const rawBookList = rule.search?.result || 'tr, dl, li, div.item, .bookbox'
+    const normalizedBookList = (!rawBookList.startsWith('@js:') && !rawBookList.startsWith('<js>') && !rawBookList.startsWith('$.') && rawBookList.includes(','))
+      ? rawBookList.split(/\s*,\s*/).map(s => s.trim()).filter(Boolean).join('||')
+      : rawBookList
     const searchBookUrl = rule.search?.bookUrl || setRuleSuffix(rule.search?.bookName || 'h3 a, h4 a, td:nth-child(1) a, a', 'href')
     ruleSearch = {
-      bookList: rule.search?.result || 'tr, dl, li, div.item, .bookbox',
+      bookList: normalizedBookList,
       name: setRuleSuffix(rule.search?.bookName || 'h3 a, h4 a, td:nth-child(1) a, a', 'text'),
       author: setRuleSuffix(rule.search?.author || '.author, td:nth-child(3)', 'text'),
       bookUrl: searchBookUrl,
@@ -1198,31 +1733,52 @@ export function convertToLegado3Format(sourceDetail) {
       ruleBookInfo.tocUrl = rule.bookInfo?.tocUrl || rule.search?.tocUrl
     }
 
-    // 3. 构造 Legado ruleToc (智能规范化指向 a 标签)
+    // 3. 构造 Legado ruleToc (兼容多分支、带伪类/属性后缀的 a 标签识别)
     let rawItem = (rule.toc?.item || '#list a, dd a, li a').trim()
-    const endsWithAnchor = /(^|\s|>)a$/i.test(rawItem)
+    let normalizedTocList = rawItem
+    if (rawItem && !rawItem.startsWith('@js:') && !rawItem.startsWith('<js>') && !rawItem.startsWith('$.')) {
+      normalizedTocList = rawItem.split(/\s*(?:\|\||,)\s*/).map(s => s.trim()).filter(Boolean).join('||')
+    }
+    const tocBranches = normalizedTocList.split('||').map(s => s.trim()).filter(Boolean)
+    const isAnchorBranch = (sel) => {
+      if (!sel || sel.startsWith('@js:') || sel.startsWith('<js>') || sel.startsWith('$.')) return false
+      const stripped = sel.replace(/(\[[^\]]*\]|:[a-zA-Z0-9_-]+(\([^)]*\))?)+$/g, '').trim()
+      return /(?:^|[\s>+~])a$/i.test(stripped)
+    }
+    const allEndsWithAnchor = tocBranches.length > 0 && tocBranches.every(isAnchorBranch)
+    const anyEndsWithAnchor = tocBranches.some(isAnchorBranch)
 
     ruleToc = {
-      chapterList: rawItem,
-      chapterName: rule.toc?.chapterName || (endsWithAnchor ? 'text' : 'a@text'),
-      chapterUrl: rule.toc?.chapterUrl || (endsWithAnchor ? 'href' : 'a@href')
+      chapterList: normalizedTocList,
+      chapterName: rule.toc?.chapterName || (allEndsWithAnchor ? 'text' : (anyEndsWithAnchor ? 'a@text||text' : 'a@text')),
+      chapterUrl: rule.toc?.chapterUrl || (allEndsWithAnchor ? 'href' : (anyEndsWithAnchor ? 'a@href||href' : 'a@href'))
     }
 
     if (rule.toc?.nextPage || rule.toc?.nextTocUrl) {
       ruleToc.nextTocUrl = rule.toc?.nextPage || rule.toc?.nextTocUrl
     }
 
-    // 4. 构造 Legado ruleContent
-    let contentSel = rule.chapter?.content || '#content'
-    if (!contentSel.includes('@')) {
-      contentSel = `${contentSel}@textNodes`
+    // 4. 构造 Legado ruleContent（保留纯容器选择器，不强制追加 @textNodes）
+    let contentSel = (rule.chapter?.content || '#content').trim()
+    if (contentSel && !contentSel.startsWith('@js:') && !contentSel.startsWith('<js>') && !contentSel.startsWith('$.') && contentSel.includes(',')) {
+      contentSel = contentSel.split(/\s*,\s*/).map(s => s.trim()).filter(Boolean).join('||')
     }
 
     ruleContent = {
-      content: contentSel
+      content: contentSel || '#content'
     }
     if (rule.chapter?.filterTxt) {
-      ruleContent.replaceRegex = `##${rule.chapter.filterTxt}`
+      const cleanedFilter = String(rule.chapter.filterTxt)
+        .trim()
+        .replace(/^#+/, '')
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(Boolean)
+        .join('|')
+        .replace(/\s*\|\s*/g, '|')
+      if (cleanedFilter) {
+        ruleContent.replaceRegex = `##${cleanedFilter}`
+      }
     }
     if (rule.chapter?.nextPage || rule.chapter?.nextContentUrl) {
       ruleContent.nextContentUrl = rule.chapter?.nextPage || rule.chapter?.nextContentUrl
@@ -1249,7 +1805,7 @@ export function convertToLegado3Format(sourceDetail) {
     enabledCookieJar: false,
     header: rule.header || JSON.stringify(defaultHeader),
     lastUpdateTime: Date.now(),
-    respondTime: 180,
+    respondTime: (typeof measuredRespondTime === 'number' && measuredRespondTime > 0) ? measuredRespondTime : 180,
     ruleContent,
     ruleSearch,
     ruleToc,
@@ -1437,6 +1993,10 @@ export function importCustomSource(fileContent) {
     })
 
     loadCustomSources()
+    const importedIds = normalizedList.map(r => r.id).filter(Boolean)
+    if (importedIds.length > 0) {
+      clearSourceCheckStatus(importedIds)
+    }
     return { success: true, count: normalizedList.length }
   } catch (err) {
     return { success: false, error: '解析 JSON 失败: ' + err.message }

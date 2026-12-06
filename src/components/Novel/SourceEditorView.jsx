@@ -10,6 +10,7 @@ export function SourceEditorView() {
     beginBatchTest, stopBatchTest: handleStopBatchTest, resetBatchTestState,
     selectedSourceIds: selectedIds, setSelectedSourceIds: setSelectedIds,
     invalidSourceIds: invalidIds, setInvalidSourceIds: setInvalidIds,
+    connectOnlySourceIds: connectOnlyIds, setConnectOnlySourceIds: setConnectOnlyIds,
     sourceErrors, setSourceErrors, clearSourceErrors
   } = useStore()
 
@@ -19,7 +20,7 @@ export function SourceEditorView() {
   // 书源列表状态
   const [sources, setSources] = useState([])
   const [searchQuery, setSearchQuery] = useState('')
-  const [filterMode, setFilterMode] = useState('all') // 'all' | 'enabled' | 'disabled' | 'invalid'
+  const [filterMode, setFilterMode] = useState('all') // 'all' | 'enabled' | 'disabled' | 'connect_only' | 'invalid'
   const [loading, setLoading] = useState(false)
   const [displayLimit, setDisplayLimit] = useState(100) // 分批渐进式秒开渲染，彻底消除卡顿
 
@@ -72,13 +73,59 @@ export function SourceEditorView() {
     setLogs(prev => [...prev, `[${new Date().toLocaleTimeString()}] ${msg}`])
   }
 
-  // 加载全量书源详情
+  // 加载全量书源详情，并自动恢复历史检测状态（与真实存在的书源 ID 求交集）
   const reloadSources = async () => {
     setLoading(true)
     try {
-      const list = await window.api?.novelGetSourcesDetail?.()
+      const [list, statusRes] = await Promise.all([
+        window.api?.novelGetSourcesDetail?.(),
+        window.api?.novelGetSourceCheckStatus?.().catch(() => null)
+      ])
       if (Array.isArray(list)) {
-        setSources(list)
+        const rawStatusMap = (statusRes && typeof statusRes === 'object')
+          ? (statusRes.statusMap && typeof statusRes.statusMap === 'object'
+              ? statusRes.statusMap
+              : (statusRes.data && typeof statusRes.data === 'object' ? statusRes.data : statusRes))
+          : null
+
+        const validSourceIdSet = new Set(list.map(s => s.id))
+        const restoredInvalid = new Set()
+        const restoredConnectOnly = new Set()
+        const restoredErrors = {}
+
+        const mergedList = list.map(src => {
+          const entry = rawStatusMap && typeof rawStatusMap[src.id] === 'object' ? rawStatusMap[src.id] : null
+          const existingRt = Number(src.respondTime)
+          const entryRt = entry ? Number(entry.respondTime ?? entry.durationMs) : 0
+          const nextRt = existingRt > 0
+            ? existingRt
+            : (entry && entry.status !== 'invalid' && entryRt > 0 ? entryRt : null)
+          return nextRt !== null ? { ...src, respondTime: nextRt } : src
+        })
+
+        setSources(mergedList)
+
+        if (!useStore.getState().batchTesting && rawStatusMap && typeof rawStatusMap === 'object') {
+          for (const [id, entry] of Object.entries(rawStatusMap)) {
+            if (!validSourceIdSet.has(id) || !entry || typeof entry !== 'object') continue
+            if (entry.status === 'invalid') {
+              restoredInvalid.add(id)
+              if (entry.error) restoredErrors[id] = entry.error
+            } else if (entry.status === 'connect_only') {
+              restoredConnectOnly.add(id)
+              restoredErrors[id] = entry.error || '仅首页可连通，未检出测试书目，规则待核'
+            }
+          }
+          setInvalidIds(restoredInvalid)
+          setConnectOnlyIds(restoredConnectOnly)
+          setSourceErrors(restoredErrors)
+        }
+
+        setSelectedIds(prev => {
+          if (!prev || prev.size === 0) return prev
+          const filtered = new Set(Array.from(prev).filter(id => validSourceIdSet.has(id)))
+          return filtered.size === prev.size ? prev : filtered
+        })
       }
     } catch (e) {
       console.error('获取书源失败:', e)
@@ -112,6 +159,32 @@ export function SourceEditorView() {
     try {
       const res = await window.api?.novelDeleteSource?.(src.id)
       if (res?.success) {
+        if (!res.disabledOnly) {
+          setSelectedIds(prev => {
+            if (!prev.has(src.id)) return prev
+            const next = new Set(prev)
+            next.delete(src.id)
+            return next
+          })
+          setInvalidIds(prev => {
+            if (!prev.has(src.id)) return prev
+            const next = new Set(prev)
+            next.delete(src.id)
+            return next
+          })
+          setConnectOnlyIds(prev => {
+            if (!prev.has(src.id)) return prev
+            const next = new Set(prev)
+            next.delete(src.id)
+            return next
+          })
+          setSourceErrors(prev => {
+            if (!Object.prototype.hasOwnProperty.call(prev, src.id)) return prev
+            const next = { ...prev }
+            delete next[src.id]
+            return next
+          })
+        }
         showToast(`书源“${src.name}”已${res.disabledOnly ? '停用' : '删除'}`, 'success')
         reloadSources()
       } else {
@@ -122,7 +195,7 @@ export function SourceEditorView() {
     }
   }
 
-  // 打开编辑书源
+  // 打开编辑书源（保留完整元数据与 rawLegadoRule 实现无损编辑）
   const handleEdit = (src, e) => {
     e?.stopPropagation()
     const rule = src.rule || {
@@ -132,10 +205,15 @@ export function SourceEditorView() {
       toc: {},
       chapter: {}
     }
+    const rawLegado = src.rawLegadoRule || rule.rawLegadoRule || null
     setEditModal({
       id: src.id,
+      _customFileName: src._customFileName || rule._customFileName || null,
+      isBuiltin: Boolean(src.isBuiltin),
+      rawLegadoRule: rawLegado ? JSON.parse(JSON.stringify(rawLegado)) : null,
+      originalRule: JSON.parse(JSON.stringify(rule)),
       name: rule.name || src.name,
-      url: rule.url || src.baseUrl,
+      url: rule.url || src.baseUrl || '',
       encoding: rule.encoding || rule.charset || 'utf-8',
       searchUrl: rule.search?.url || '',
       searchMethod: rule.search?.method?.toUpperCase() || 'GET',
@@ -148,17 +226,23 @@ export function SourceEditorView() {
     })
   }
 
-  // 保存修改后的书源
+  // 保存修改后的书源（保留原 ID、_customFileName、isBuiltin 与完整 rawLegadoRule）
   const handleSaveEdit = async () => {
     if (!editModal.name.trim() || !editModal.url.trim()) {
       showToast('书源名称和主站网址不能为空', 'error')
       return
     }
+    const baseRule = editModal.originalRule ? { ...editModal.originalRule } : {}
     const ruleObj = {
+      ...baseRule,
+      id: editModal.id,
+      _customFileName: editModal._customFileName || undefined,
+      isBuiltin: Boolean(editModal.isBuiltin),
       name: editModal.name.trim(),
       url: editModal.url.trim(),
       encoding: editModal.encoding,
       search: {
+        ...(baseRule.search || {}),
         url: editModal.searchUrl.trim(),
         method: editModal.searchMethod,
         result: editModal.resultSelector.trim(),
@@ -166,17 +250,26 @@ export function SourceEditorView() {
         author: editModal.authorSelector.trim()
       },
       toc: {
+        ...(baseRule.toc || {}),
         item: editModal.chapterSelector.trim()
       },
       chapter: {
+        ...(baseRule.chapter || {}),
         content: editModal.contentSelector.trim(),
         filterTxt: editModal.cleanRules
       }
     }
+    if (editModal.rawLegadoRule) {
+      ruleObj.rawLegadoRule = editModal.rawLegadoRule
+    }
     try {
       const res = await window.api?.novelSaveSource?.(ruleObj)
       if (res?.success) {
-        showToast(`书源“${editModal.name}”保存成功！`, 'success')
+        if (editModal.isBuiltin || res.isCopy || res.savedAsCopy) {
+          showToast(`内置核心源“${editModal.name}”已另存为自定义副本！`, 'success')
+        } else {
+          showToast(`书源“${editModal.name}”保存成功！`, 'success')
+        }
         setEditModal(null)
         reloadSources()
       } else {
@@ -193,7 +286,7 @@ export function SourceEditorView() {
       const res = await window.api?.novelImportSource?.()
       if (res?.canceled) return
       if (res?.success) {
-        resetBatchTestState()
+        await resetBatchTestState()
         showToast(`成功导入 ${res.count || 1} 个书源！`, 'success')
         reloadSources()
       } else {
@@ -339,7 +432,7 @@ export function SourceEditorView() {
     const modalState = {
       src,
       running: true,
-      logs: [`[测试启动] 正在对书源《${src.name}》进行全链路诊断...`, `[域名基准] ${src.baseUrl || s.rule?.url || '原生接口'}`],
+      logs: [`[测试启动] 正在对书源《${src.name}》进行全链路诊断...`, `[域名基准] ${src.baseUrl || src.rule?.url || '原生接口'}`],
       result: null
     }
     setTestSourceModal(modalState)
@@ -355,8 +448,18 @@ export function SourceEditorView() {
       const searchTime = Date.now() - startTime
 
       if (!searchRes || !searchRes.success || !Array.isArray(searchRes.results) || searchRes.results.length === 0) {
+        if (searchRes?.connectOnly && (!Array.isArray(searchRes.results) || searchRes.results.length === 0)) {
+          const msg = '仅首页连通（未匹配到测试书名），无法继续抓取目录样本，建议填入测试书名后再测'
+          appendModalLog(`⚠️ [仅连通待核] ${msg} (${searchTime}ms)`)
+          setTestSourceModal(prev => prev ? ({
+            ...prev,
+            running: false,
+            result: { success: false, connectOnly: true, reason: msg }
+          }) : null)
+          return
+        }
         appendModalLog(`❌ [搜书失败] 未搜到任何结果或连接超时 (${searchTime}ms)`)
-        setTestSourceModal(prev => prev ? ({ ...prev, running: false, result: { success: false, reason: '搜索无响应或超时' } }) : null)
+        setTestSourceModal(prev => prev ? ({ ...prev, running: false, result: { success: false, reason: searchRes?.error || '搜索无响应或超时' } }) : null)
         return
       }
 
@@ -456,15 +559,18 @@ export function SourceEditorView() {
     const latestStore = useStore.getState()
     const nextSelected = new Set(latestStore.selectedSourceIds)
     const nextInvalid = new Set(latestStore.invalidSourceIds)
+    const nextConnectOnly = new Set(latestStore.connectOnlySourceIds)
     const nextErrors = { ...latestStore.sourceErrors }
+    const nextRespondTimes = {}
 
     let currentDone = 0
     let validCnt = 0
+    let connectOnlyCnt = 0
     let invalidCnt = 0
     let anyAborted = false
     let lastFlushTime = Date.now()
 
-    // 🚀 实时同步状态到 UI，使用户在检测中和中断后都能瞬间看到失效书源被勾选！
+    // 🚀 实时同步状态到 UI，使用户在检测中和中断后都能瞬间看到失效与待核书源标记！
     const flushUIState = (force = false) => {
       if (!isCurrentRun()) return
       const now = Date.now()
@@ -472,6 +578,7 @@ export function SourceEditorView() {
         lastFlushTime = now
         setSelectedIds(new Set(nextSelected), myRunId)
         setInvalidIds(new Set(nextInvalid), myRunId)
+        setConnectOnlyIds(new Set(nextConnectOnly), myRunId)
         setSourceErrors({ ...nextErrors }, myRunId)
       }
     }
@@ -510,19 +617,38 @@ export function SourceEditorView() {
         }
 
         let shouldForceFlush = false
-        if (!testErr && testRes && testRes.success) {
+        const isConnectOnlyRes = !testErr && testRes && testRes.success && (Boolean(testRes.connectOnly) || testRes.status === 'connect_only')
+        const isValidRes = !testErr && testRes && testRes.success && !isConnectOnlyRes
+
+        if (isValidRes) {
+          // 1. valid：三态互斥，移除失效/待核与报错，复测时移出勾选
           validCnt++
-          // 若之前是失效状态，复测成功后自动解封恢复并清除错误记录！
           const hadInvalid = nextInvalid.delete(src.id)
+          const hadConnectOnly = nextConnectOnly.delete(src.id)
           const hadError = Object.prototype.hasOwnProperty.call(nextErrors, src.id)
           if (hadError) delete nextErrors[src.id]
           const hadSelected = isOnlySelected ? nextSelected.delete(src.id) : false
-          if (hadInvalid || hadError || hadSelected) {
+          if (Number(testRes.durationMs) > 0) {
+            nextRespondTimes[src.id] = Number(testRes.durationMs)
+          }
+          if (hadInvalid || hadConnectOnly || hadError || hadSelected) {
             shouldForceFlush = true
           }
+        } else if (isConnectOnlyRes) {
+          // 2. connect_only：移除失效，移入待核并写入提示，绝不放入 nextSelected 防止误删
+          connectOnlyCnt++
+          nextInvalid.delete(src.id)
+          if (isOnlySelected) nextSelected.delete(src.id)
+          nextConnectOnly.add(src.id)
+          nextErrors[src.id] = testRes.error || '仅首页可连通，未检出测试书目，规则待核'
+          if (Number(testRes.durationMs) > 0) {
+            nextRespondTimes[src.id] = Number(testRes.durationMs)
+          }
+          shouldForceFlush = true
         } else {
-          // 校验不通过 ➔ 判定为失效，实时标记并自动勾选！
+          // 3. invalid：移除待核，加入失效与勾选，写入具体报错
           invalidCnt++
+          nextConnectOnly.delete(src.id)
           nextInvalid.add(src.id)
           nextSelected.add(src.id)
           nextErrors[src.id] = testErr
@@ -534,10 +660,17 @@ export function SourceEditorView() {
         if (!isCurrentRun()) return
         currentDone++
         setBatchProgress(
-          { current: currentDone, total: targetList.length, validCount: validCnt, invalidCount: invalidCnt, concurrency: CONCURRENCY },
+          {
+            current: currentDone,
+            total: targetList.length,
+            validCount: validCnt,
+            connectOnlyCount: connectOnlyCnt,
+            invalidCount: invalidCnt,
+            concurrency: CONCURRENCY
+          },
           myRunId
         )
-        // 🚀 失效判定及状态恢复时即时强制同步，普通正常源按 120ms 节流推送
+        // 🚀 失效/待核判定及状态恢复时即时强制同步，普通正常源按 120ms 节流推送
         flushUIState(shouldForceFlush)
       }
     }
@@ -553,13 +686,24 @@ export function SourceEditorView() {
     if (!isCurrentRun()) return
 
     flushUIState(true)
+    if (Object.keys(nextRespondTimes).length > 0) {
+      setSources(prev => prev.map(s => (nextRespondTimes[s.id] ? { ...s, respondTime: nextRespondTimes[s.id] } : s)))
+    }
+    try {
+      await window.api?.novelFlushSourceCheckStatus?.()
+    } catch (_) {}
+
     if (!isCurrentRun()) return
     setBatchTesting(false)
 
     if (anyAborted) {
-      showToast(`检测已中断！已保留当前已检测出的 ${invalidCnt} 个失效书源。`, 'info')
+      const connectOnlyHint = connectOnlyCnt > 0 ? `，${connectOnlyCnt} 个仅连通待核` : ''
+      showToast(`检测已中断！已保留当前已检测出的 ${invalidCnt} 个失效书源${connectOnlyHint}。`, 'info')
     } else {
-      showToast(`🎉 检测完成！通过: ${validCnt} 个，未通过: ${invalidCnt} 个！已自动标记具体失败原因！`, invalidCnt > 0 ? 'warning' : 'success')
+      showToast(
+        `🎉 检测完成！通过: ${validCnt} 个，仅连通待核: ${connectOnlyCnt} 个，未通过: ${invalidCnt} 个！`,
+        invalidCnt > 0 ? 'warning' : (connectOnlyCnt > 0 ? 'info' : 'success')
+      )
     }
   }
 
@@ -578,6 +722,18 @@ export function SourceEditorView() {
     setRetestConcurrency(targetConc)
     const invalidList = sources.filter(s => invalidIds.has(s.id))
     handleOpenValidateConfigModal(invalidList, targetConc)
+  }
+
+  // 针对仅连通待核书源稳健复测
+  const handleRetestConnectOnlySources = (customConc = null) => {
+    if (connectOnlyIds.size === 0) {
+      showToast('当前没有仅连通待核书源需要复测', 'info')
+      return
+    }
+    const targetConc = customConc !== null && Number(customConc) > 0 ? Number(customConc) : (retestConcurrency || 2)
+    setRetestConcurrency(targetConc)
+    const connectOnlyList = sources.filter(s => connectOnlyIds.has(s.id))
+    handleOpenValidateConfigModal(connectOnlyList, targetConc)
   }
 
   // 批量删除进度状态
@@ -599,6 +755,7 @@ export function SourceEditorView() {
     setDeleteProgress({ current: 0, total: count, successCount: 0 })
 
     const idList = Array.from(selectedIds)
+    const deletedIds = []
     const BATCH_SIZE = 10
     let successCnt = 0
 
@@ -608,6 +765,7 @@ export function SourceEditorView() {
         const res = await window.api?.novelDeleteSource?.(slice)
         if (res?.success) {
           successCnt += slice.length
+          deletedIds.push(...slice)
         }
       } catch (_) {}
 
@@ -617,10 +775,27 @@ export function SourceEditorView() {
       await new Promise(r => setTimeout(r, 40))
     }
 
+    const deletedSet = new Set(deletedIds)
     setSelectedIds(new Set())
-    setInvalidIds(new Set())
+    if (deletedSet.size > 0) {
+      setInvalidIds(prev => {
+        const next = new Set(prev)
+        deletedSet.forEach(id => next.delete(id))
+        return next
+      })
+      setConnectOnlyIds(prev => {
+        const next = new Set(prev)
+        deletedSet.forEach(id => next.delete(id))
+        return next
+      })
+      setSourceErrors(prev => {
+        const next = { ...prev }
+        deletedSet.forEach(id => delete next[id])
+        return next
+      })
+    }
     setBatchDeleting(false)
-    showToast(`✅ 成功清除 ${successCnt} 个失效书源！`, 'success')
+    showToast(`✅ 成功清除 ${successCnt} 个书源！`, 'success')
     reloadSources()
   }
 
@@ -647,10 +822,11 @@ export function SourceEditorView() {
     }
   }
 
-  // 多维度、不区分大小写的书源搜索过滤逻辑（支持按启用/停用/失效状态筛选）
+  // 多维度、不区分大小写的书源搜索过滤逻辑（支持按启用/停用/仅连通待核/失效状态筛选）
   const filteredSources = sources.filter(s => {
     if (filterMode === 'enabled' && !s.enabled) return false
     if (filterMode === 'disabled' && s.enabled) return false
+    if (filterMode === 'connect_only' && !connectOnlyIds.has(s.id)) return false
     if (filterMode === 'invalid' && !invalidIds.has(s.id)) return false
 
     if (!searchQuery || !searchQuery.trim()) return true
@@ -669,7 +845,7 @@ export function SourceEditorView() {
     try {
       const res = await window.api?.novelClearAllSources?.()
       if (res?.success) {
-        resetBatchTestState()
+        await resetBatchTestState()
         showToast('已成功清空所有书源！当前处于纯净空书源模式。', 'success')
         reloadSources()
       } else {
@@ -692,6 +868,10 @@ export function SourceEditorView() {
 
   const handleSelectOnlyInvalid = () => {
     setSelectedIds(new Set(invalidIds))
+  }
+
+  const handleSelectOnlyConnectOnly = () => {
+    setSelectedIds(new Set(connectOnlyIds))
   }
 
   return (
@@ -951,8 +1131,9 @@ export function SourceEditorView() {
               <div style={{ height: '6px', background: 'var(--bg-layer2)', borderRadius: '3px', overflow: 'hidden', marginBottom: '8px' }}>
                 <div style={{ height: '100%', width: `${(batchProgress.current / (batchProgress.total || 1)) * 100}%`, background: 'var(--accent)', transition: 'width 0.2s' }} />
               </div>
-              <div style={{ display: 'flex', gap: '16px', color: 'var(--text-muted)' }}>
+              <div style={{ display: 'flex', gap: '16px', color: 'var(--text-muted)', flexWrap: 'wrap' }}>
                 <span style={{ color: '#4ade80' }}>✅ 正常可用: {batchProgress.validCount} 个</span>
+                <span style={{ color: '#f59e0b' }}>⚠️ 仅连通待核: {batchProgress.connectOnlyCount || 0} 个</span>
                 <span style={{ color: '#f87171' }}>❌ 失效/已自动勾选: {batchProgress.invalidCount} 个</span>
               </div>
             </div>
@@ -965,6 +1146,7 @@ export function SourceEditorView() {
               { id: 'all', label: `全部 (${sources.length})` },
               { id: 'enabled', label: `已启用 (${sources.filter(s => s.enabled).length})` },
               { id: 'disabled', label: `已停用 (${sources.filter(s => !s.enabled).length})` },
+              { id: 'connect_only', label: `仅连通待核 (${connectOnlyIds.size})`, badgeColor: connectOnlyIds.size > 0 ? '#f59e0b' : undefined },
               { id: 'invalid', label: `检测失效 (${invalidIds.size})`, badgeColor: invalidIds.size > 0 ? '#f87171' : undefined }
             ].map(tab => (
               <button
@@ -1052,6 +1234,63 @@ export function SourceEditorView() {
               </div>
             )}
 
+            {connectOnlyIds.size > 0 && (
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', background: 'var(--bg-layer1)', padding: '2px 8px', borderRadius: '6px', border: '1px solid rgba(245, 158, 11, 0.35)' }}>
+                <button
+                  onClick={handleSelectOnlyConnectOnly}
+                  style={{
+                    padding: '2px 6px', borderRadius: '4px', border: '1px solid #f59e0b',
+                    background: 'rgba(245, 158, 11, 0.12)', color: '#f59e0b', cursor: 'pointer', fontSize: '11px'
+                  }}
+                  title="仅勾选当前仅首页连通、规则待核的书源"
+                >
+                  ⚠️ 仅勾选待核 ({connectOnlyIds.size})
+                </button>
+
+                {invalidIds.size === 0 && (
+                  <>
+                    <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>| 复测线程:</span>
+                    <select
+                      value={retestConcurrency}
+                      onChange={e => setRetestConcurrency(Number(e.target.value))}
+                      disabled={batchTesting}
+                      style={{
+                        background: 'var(--bg-layer2)',
+                        color: 'var(--accent-light)',
+                        border: '1px solid var(--border-subtle)',
+                        borderRadius: '4px',
+                        padding: '2px 4px',
+                        fontSize: '11px',
+                        fontWeight: 600,
+                        cursor: batchTesting ? 'not-allowed' : 'pointer',
+                        outline: 'none'
+                      }}
+                      title="选择复测时的并发线程数"
+                    >
+                      <option value={1}>1 线程 (单线程极限防封)</option>
+                      <option value={2}>2 线程 (双线程防限速)</option>
+                      <option value={3}>3 线程 (推荐稳健)</option>
+                      <option value={5}>5 线程 (快速复测)</option>
+                    </select>
+                  </>
+                )}
+
+                <button
+                  onClick={() => handleRetestConnectOnlySources(retestConcurrency)}
+                  disabled={batchTesting}
+                  style={{
+                    padding: '3px 10px', borderRadius: '4px', border: '1px solid #f59e0b',
+                    background: 'rgba(245, 158, 11, 0.15)', color: '#fbbf24', cursor: batchTesting ? 'not-allowed' : 'pointer', fontSize: '11px',
+                    fontWeight: 600, display: 'flex', alignItems: 'center', gap: '4px'
+                  }}
+                  title={`以 ${retestConcurrency} 线程对仅连通待核书源重新发起验证`}
+                >
+                  <span>🔄</span>
+                  <span>复测待核 ({retestConcurrency}线程 · {connectOnlyIds.size}个)</span>
+                </button>
+              </div>
+            )}
+
             {selectedIds.size > 0 && (
               <button
                 onClick={() => setSelectedIds(new Set())}
@@ -1112,13 +1351,15 @@ export function SourceEditorView() {
                 {filteredSources.slice(0, displayLimit).map((src, idx) => {
                   const isSelected = selectedIds.has(src.id)
                   const isInvalid = invalidIds.has(src.id)
+                  const isConnectOnly = !isInvalid && connectOnlyIds.has(src.id)
+                  const respondMs = Number(src.respondTime)
                   return (
                     <div
                       key={src.id || idx}
                       style={{
                         background: isSelected ? 'var(--bg-layer2)' : 'var(--bg-layer1)',
                         borderRadius: '10px',
-                        border: `1px solid ${isInvalid ? '#f87171' : (isSelected ? 'var(--accent)' : 'var(--border-subtle)')}`,
+                        border: `1px solid ${isInvalid ? '#f87171' : (isConnectOnly ? '#f59e0b' : (isSelected ? 'var(--accent)' : 'var(--border-subtle)'))}`,
                         padding: '14px 18px',
                         display: 'flex',
                         alignItems: 'center',
@@ -1146,7 +1387,7 @@ export function SourceEditorView() {
 
                       {/* 书源信息 */}
                       <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px', flexWrap: 'wrap' }}>
                           <span style={{ fontWeight: 600, fontSize: '14px', color: 'var(--text-primary)' }}>
                             {src.name}
                           </span>
@@ -1177,7 +1418,54 @@ export function SourceEditorView() {
                                 </span>
                               </span>
                             </div>
+                          ) : isConnectOnly ? (
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                              <span
+                                style={{
+                                  fontSize: '11px',
+                                  padding: '2px 8px',
+                                  borderRadius: '4px',
+                                  background: 'rgba(245, 158, 11, 0.15)',
+                                  color: '#f59e0b',
+                                  fontWeight: 600,
+                                  border: '1px solid rgba(245, 158, 11, 0.35)',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  maxWidth: '420px',
+                                  whiteSpace: 'nowrap',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis'
+                                }}
+                                title={sourceErrors[src.id] || '仅首页可连通，未检出测试书目，规则待核'}
+                              >
+                                <span>⚠️ 仅连通待核:</span>
+                                <span style={{ color: '#fcd34d' }}>
+                                  {sourceErrors[src.id] || '仅首页可连通，未检出测试书目，规则待核'}
+                                </span>
+                              </span>
+                            </div>
                           ) : null}
+                          {!isInvalid && respondMs > 0 && (
+                            <span
+                              style={{
+                                fontSize: '11px',
+                                padding: '1px 6px',
+                                borderRadius: '4px',
+                                background: respondMs < 1500
+                                  ? 'rgba(74, 222, 128, 0.14)'
+                                  : (respondMs < 4000 ? 'rgba(250, 204, 21, 0.14)' : 'rgba(248, 113, 113, 0.14)'),
+                                color: respondMs < 1500
+                                  ? '#4ade80'
+                                  : (respondMs < 4000 ? '#facc15' : '#f87171'),
+                                fontFamily: 'monospace',
+                                fontWeight: 600
+                              }}
+                              title={`最近实测响应耗时 ${Math.round(respondMs)}ms`}
+                            >
+                              ⚡ {Math.round(respondMs)}ms
+                            </span>
+                          )}
                           <span style={{
                             fontSize: '11px', padding: '1px 6px', borderRadius: '4px',
                             background: src.isCustom ? '#8b5cf620' : (src.isBuiltin ? '#3b82f620' : '#10b98120'),
@@ -1695,10 +1983,17 @@ export function SourceEditorView() {
 
             {/* 顶栏说明 */}
             <div style={{
-              background: 'var(--bg-layer2)', padding: '10px 14px', borderRadius: '6px',
-              fontSize: '12px', color: 'var(--text-secondary)', lineHeight: '1.5'
+              background: editModal.isBuiltin ? 'rgba(245, 158, 11, 0.12)' : 'var(--bg-layer2)',
+              border: editModal.isBuiltin ? '1px solid rgba(245, 158, 11, 0.35)' : 'none',
+              padding: '10px 14px',
+              borderRadius: '6px',
+              fontSize: '12px',
+              color: editModal.isBuiltin ? '#fbbf24' : 'var(--text-secondary)',
+              lineHeight: '1.5'
             }}>
-              💡 修改提示：您可以调整书源的名字、请求方式、编码格式、接口网址或 DOM 选择器。网址中支持使用 <code>%s</code> 作为搜书关键词占位符。
+              {editModal.isBuiltin
+                ? '⚠️ 当前正在编辑内置核心源：保存时不会覆盖原生核心引擎，而是将【另存为自定义副本】并独立生效。'
+                : <>💡 修改提示：您可以调整书源的名字、请求方式、编码格式、接口网址或 DOM 选择器。网址中支持使用 <code>%s</code> 作为搜书关键词占位符。</>}
             </div>
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px' }}>
@@ -1873,7 +2168,7 @@ export function SourceEditorView() {
                   border: 'none', cursor: 'pointer', fontWeight: 600, fontSize: '13px'
                 }}
               >
-                💾 保存修改
+                {editModal.isBuiltin ? '💾 另存为自定义副本' : '💾 保存修改'}
               </button>
             </div>
           </div>
@@ -1918,7 +2213,7 @@ export function SourceEditorView() {
             {/* 诊断结果头部卡片 */}
             <div style={{
               background: 'var(--bg-layer2)', padding: '12px 16px', borderRadius: '8px',
-              border: `1px solid ${testSourceModal.running ? 'var(--accent)' : (testSourceModal.result?.success ? '#4ade80' : '#f87171')}`
+              border: `1px solid ${testSourceModal.running ? 'var(--accent)' : (testSourceModal.result?.success ? '#4ade80' : (testSourceModal.result?.connectOnly ? '#f59e0b' : '#f87171'))}`
             }}>
               {testSourceModal.running ? (
                 <div style={{ display: 'flex', alignItems: 'center', gap: '10px', color: 'var(--accent-light)', fontSize: '13px' }}>
@@ -1932,6 +2227,15 @@ export function SourceEditorView() {
                   </div>
                   <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
                     总响应时间: {testSourceModal.result.totalTime}ms | 搜到图书: {testSourceModal.result.count} 本 | 首书目录: {testSourceModal.result.chapters} 章 | 提取正文: {testSourceModal.result.contentLen} 字
+                  </div>
+                </div>
+              ) : testSourceModal.result?.connectOnly ? (
+                <div>
+                  <div style={{ color: '#f59e0b', fontWeight: 600, fontSize: '14px', marginBottom: '4px' }}>
+                    ⚠️ 诊断结果：仅首页连通（未匹配到测试书名）
+                  </div>
+                  <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+                    {testSourceModal.result?.reason}
                   </div>
                 </div>
               ) : (

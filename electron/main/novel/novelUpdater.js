@@ -3,7 +3,7 @@ import { readFile as readFileAsync } from 'fs/promises'
 import { join } from 'path'
 import { getPortableDataDir } from '../portablePath.js'
 import { getBookById, updateBook, getAllBooks, addBook } from '../database.js'
-import { getNovelChapters, getChapterContent, searchNovels, getAllSourcesInfo, getEnabledSources } from './sourceManager.js'
+import { getNovelChapters, getChapterContent, searchNovels, getAllSourcesInfo, getEnabledSources, sourceHealthMap, recordSourceHealth } from './sourceManager.js'
 import { buildEpub } from './epubBuilder.js'
 import { toSimplified } from './utils.js'
 import { applyReplaceRules } from './replaceRuleEngine.js'
@@ -1044,66 +1044,6 @@ const VERIFIED_TOC_TTL_MS = 15 * 60 * 1000
 // 跨次换源同 URL 短时目录弱缓存（TTL 60 秒），减轻目标站并发探活压力
 const recentTocCache = new Map()
 const RECENT_TOC_TTL_MS = 60 * 1000
-
-// 书源运行期健康度与响应延迟缓存（key: sourceId -> { okCount, failCount, avgLatencyMs, lastUpdatedAt }）
-const sourceHealthMap = new Map()
-
-function getSourceHealthFilePath() {
-  return join(getPortableDataDir(), 'source_health.json')
-}
-
-function loadSourceHealthFromDisk() {
-  try {
-    const p = getSourceHealthFilePath()
-    if (existsSync(p)) {
-      const data = JSON.parse(readFileSync(p, 'utf-8'))
-      if (typeof data === 'object' && data !== null) {
-        for (const [k, v] of Object.entries(data)) {
-          sourceHealthMap.set(k, v)
-        }
-      }
-    }
-  } catch (_) {}
-}
-
-// 初始化时从本地存储恢复书源健康度与死站记录
-loadSourceHealthFromDisk()
-
-let saveHealthTimer = null
-function scheduleSaveSourceHealth() {
-  if (saveHealthTimer) return
-  saveHealthTimer = setTimeout(() => {
-    saveHealthTimer = null
-    try {
-      const obj = Object.fromEntries(sourceHealthMap.entries())
-      writeFileSync(getSourceHealthFilePath(), JSON.stringify(obj, null, 2), 'utf-8')
-    } catch (_) {}
-  }, 2500)
-}
-
-function recordSourceHealth(sourceId, isSuccess, latencyMs = 2000) {
-  if (!sourceId) return
-  const prev = sourceHealthMap.get(sourceId) || { okCount: 0, failCount: 0, avgLatencyMs: 2500, lastUpdatedAt: 0 }
-  if (isSuccess) {
-    const nextOk = prev.okCount + 1
-    const nextAvg = prev.okCount === 0
-      ? latencyMs
-      : Math.round(prev.avgLatencyMs * 0.6 + latencyMs * 0.4)
-    sourceHealthMap.set(sourceId, {
-      okCount: nextOk,
-      failCount: 0,
-      avgLatencyMs: nextAvg,
-      lastUpdatedAt: Date.now()
-    })
-  } else {
-    sourceHealthMap.set(sourceId, {
-      ...prev,
-      failCount: prev.failCount + 1,
-      lastUpdatedAt: Date.now()
-    })
-  }
-  scheduleSaveSourceHealth()
-}
 
 /**
  * 快速搜索可用替代书源（专用于换源弹窗）

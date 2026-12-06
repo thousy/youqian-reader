@@ -281,10 +281,11 @@ export const useStore = create((set, get) => ({
   _batchSeq: 0,
   activeBatchRunId: 0,
   testConcurrency: 30,
-  batchProgress: { current: 0, total: 0, validCount: 0, invalidCount: 0, concurrency: 30 },
+  batchProgress: { current: 0, total: 0, validCount: 0, connectOnlyCount: 0, invalidCount: 0, concurrency: 30 },
   selectedSourceIds: new Set(),
   invalidSourceIds: new Set(),
-  sourceErrors: {}, // { [sourceId]: '失败原因描述' }
+  connectOnlySourceIds: new Set(),
+  sourceErrors: {}, // { [sourceId]: '失败原因描述或待核提示' }
 
   setBatchTesting: (v) => set(v ? { batchTesting: true } : { batchTesting: false, activeBatchRunId: 0 }),
   setTestConcurrency: (v) => set({ testConcurrency: Math.max(1, Math.min(60, parseInt(v) || 30)) }),
@@ -302,6 +303,12 @@ export const useStore = create((set, get) => ({
     if (expectedRunId !== null && s.activeBatchRunId !== expectedRunId) return s
     return {
       invalidSourceIds: typeof setOrFn === 'function' ? setOrFn(s.invalidSourceIds) : setOrFn
+    }
+  }),
+  setConnectOnlySourceIds: (setOrFn, expectedRunId = null) => set(s => {
+    if (expectedRunId !== null && s.activeBatchRunId !== expectedRunId) return s
+    return {
+      connectOnlySourceIds: typeof setOrFn === 'function' ? setOrFn(s.connectOnlySourceIds) : setOrFn
     }
   }),
   setSourceErrors: (mapOrFn, expectedRunId = null) => set(s => {
@@ -323,6 +330,7 @@ export const useStore = create((set, get) => ({
         current: 0,
         total: totalCount,
         validCount: 0,
+        connectOnlyCount: 0,
         invalidCount: 0,
         concurrency
       }
@@ -343,8 +351,15 @@ export const useStore = create((set, get) => ({
       const p = window.api?.novelCancelBatchTest?.(runningId || null)
       if (p && typeof p.catch === 'function') p.catch(() => {})
     } catch (_) {}
+    try {
+      const flushPromise = window.api?.novelFlushSourceCheckStatus?.()
+      if (flushPromise && typeof flushPromise.catch === 'function') flushPromise.catch(() => {})
+    } catch (_) {}
     if (silent !== true) {
-      showToast?.(`已中断检测！已保留已检测出的 ${batchProgress?.invalidCount || 0} 个失效书源。`, 'info')
+      const invalidN = batchProgress?.invalidCount || 0
+      const connectOnlyN = batchProgress?.connectOnlyCount || 0
+      const connectOnlyHint = connectOnlyN > 0 ? `及 ${connectOnlyN} 个仅连通待核书源` : ''
+      showToast?.(`已中断检测！已保留已检测出的 ${invalidN} 个失效书源${connectOnlyHint}。`, 'info')
     }
   },
   resetBatchTestState: () => {
@@ -359,14 +374,21 @@ export const useStore = create((set, get) => ({
       batchTesting: false,
       selectedSourceIds: new Set(),
       invalidSourceIds: new Set(),
+      connectOnlySourceIds: new Set(),
       sourceErrors: {},
       batchProgress: {
         current: 0,
         total: 0,
         validCount: 0,
+        connectOnlyCount: 0,
         invalidCount: 0,
         concurrency: latest.testConcurrency
       }
     })
+    try {
+      const p = window.api?.novelClearSourceCheckStatus?.()
+      if (p && typeof p.catch === 'function') return p.catch(() => {})
+      return p
+    } catch (_) {}
   }
 }))

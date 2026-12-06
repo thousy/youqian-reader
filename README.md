@@ -1,10 +1,19 @@
-# YouQian书籍阅读器 📚 (V2.2.36)
+# YouQian书籍阅读器 📚 (V2.2.37)
 
-[![Version](https://img.shields.io/badge/version-2.2.36-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-2.2.37-blue.svg)](package.json)
 [![Platform](https://img.shields.io/badge/platform-Windows-lightgrey.svg)](package.json)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](package.json)
 
 **YouQian书籍阅读器 (YouQian Reader)** 是一款专为极致阅读体验打造的跨时代桌面电子书阅读器。它完美支持 **EPUB, MOBI, AZW3, PDF, TXT** 等主流格式，配备如实体纸质书般优雅的双栏流式排版，拥有毫秒级瞬开响应与极速翻页交互。
+
+---
+
+## 🚀 V2.2.37 书源校验三态持久化升级与阅读 3.0 无损编辑导出兼容 (Release Notes)
+* **书源校验结果与错误详情本地持久化**：新增 `<portableDataDir>/source_check_status.json` 增量防抖持久化存储，重启软件后自动恢复上次「检测失效」「仅连通待核」标签与失败原因，不再重复全量扫库。
+* **新增「仅首页可连（规则待核）」弱警告三态区分**：校验体系严格区分 `valid`（搜→目→正全通）、`connect_only`（仅主站 Ping 连通，未匹配到测试书/章节）、`invalid`（彻底失效），列表新增「仅连通待核」筛选胶囊与复测快捷入口，既防误杀冷门站又防止假活源混入高优列表。
+* **实测耗时与健康度单源闭环回写**：统一收口 `source_health.json` 单源读写消除多模块覆写竞态；完整跑通的书源实测耗时写回 `respondTime` 与健康度评分（`connect_only` 不享提权），直接加速日常搜书与换源调度。
+* **彻底修复「修改 -> 保存」丢失阅读 3.0 高阶规则缺陷**：编辑自定义/导入书源时按原 ID 与原文件名无损覆写（不再产生重复条目），仅增量同步改动的字段并保持 `%s`/`{{key}}` 幂等转换，完整保留原 `ruleExplore`、`ruleBookInfo`、`header` 与 `@js:` 脚本。
+* **修复阅读 3.0 导出语法与内置核心源导出兼容**：多选择器后缀改用阅读 3.0 标准的 `||` 拼接、去除强制破坏 `<p>` 分段正文提取的 `@textNodes`、规范化 `replaceRegex` 清洗前缀，并为「聚合快搜」「超级书源」提供主力站点标准阅读 3.0 导出规则。
 
 ---
 
