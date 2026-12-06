@@ -34,7 +34,7 @@ export function ReaderView() {
     annotations, setAnnotations, addAnnotationToStore, updateAnnotationInStore, removeAnnotationFromStore,
     vocabulary, setVocabulary,
     readingProgress, setReadingProgress,
-    showToast, settings,
+    showToast, showConfirm, settings,
     updateSettings
   } = useStore()
 
@@ -46,18 +46,97 @@ export function ReaderView() {
   const jumpToRef = useRef(null)
   const getTtsBlocksRef = useRef(null)
   const saveProgressTimeoutRef = useRef(null)
+  const preSearchPositionRef = useRef(null)
+  const hasJumpedInSearchRef = useRef(false)
+  const isSearchConfirmOpenRef = useRef(false)
 
-  // 全局快捷键监听 Ctrl+F 唤起书内搜索
+  const capturePreSearchPosition = React.useCallback(() => {
+    const pos = getPositionRef.current?.()
+    if (pos && typeof pos === 'object') {
+      return { ...pos }
+    }
+    const curProgress = useStore.getState().readingProgress
+    return curProgress ? { ...curProgress } : null
+  }, [])
+
+  const handleOpenSearchBox = React.useCallback(() => {
+    preSearchPositionRef.current = capturePreSearchPosition()
+    hasJumpedInSearchRef.current = false
+    setShowSearch(true)
+  }, [capturePreSearchPosition, setShowSearch])
+
+  const handleCloseSearchBox = React.useCallback(async () => {
+    setShowSearch(false)
+
+    const shouldPrompt = hasJumpedInSearchRef.current && preSearchPositionRef.current
+    const savedPos = preSearchPositionRef.current
+    preSearchPositionRef.current = null
+    hasJumpedInSearchRef.current = false
+
+    if (!shouldPrompt || !savedPos || isSearchConfirmOpenRef.current) return
+
+    isSearchConfirmOpenRef.current = true
+    try {
+      const posDesc = savedPos.label
+        || savedPos.chapterTitle
+        || (typeof savedPos.percentage === 'number' ? `${Math.round(savedPos.percentage * 100)}%` : '搜索前位置')
+
+      const choice = await showConfirm(
+        '确认阅读位置',
+        `您刚刚在搜索中跳转了页面（搜索前位置：${posDesc}）。\n\n请选择关闭搜索框后的阅读位置：`,
+        {
+          buttons: [
+            { label: '1、留在现在的位置', value: 'stay', className: 'btn btn-primary' },
+            { label: '2、否、返回原先阅读的位置', value: 'return', className: 'btn btn-secondary' }
+          ]
+        }
+      )
+
+      if (choice === 'return') {
+        if (saveProgressTimeoutRef.current) {
+          clearTimeout(saveProgressTimeoutRef.current)
+          saveProgressTimeoutRef.current = null
+        }
+        if (typeof savedPos.percentage === 'number') {
+          setProgress(savedPos.percentage)
+        }
+        setReadingProgress(savedPos)
+        if (jumpToRef.current) {
+          jumpToRef.current(savedPos)
+        } else if (searchProviderRef.current?.jumpTo) {
+          searchProviderRef.current.jumpTo(savedPos)
+        }
+        const curBookId = currentBookRef.current?.id
+        if (curBookId) {
+          window.api?.saveReadingProgress?.(curBookId, savedPos)
+        }
+        showToast('已返回原先阅读的位置', 'info')
+      }
+    } finally {
+      isSearchConfirmOpenRef.current = false
+    }
+  }, [setShowSearch, showConfirm, setReadingProgress, showToast])
+
+  const handleToggleSearchBox = React.useCallback(() => {
+    if (useStore.getState().showSearch) {
+      handleCloseSearchBox()
+    } else {
+      handleOpenSearchBox()
+    }
+  }, [handleCloseSearchBox, handleOpenSearchBox])
+
+  // 全局快捷键监听 Ctrl+F 唤起/关闭书内搜索
   useEffect(() => {
     const handleGlobalKeyDown = (e) => {
       if ((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F')) {
+        if (document.querySelector('.confirm-modal-overlay')) return
         e.preventDefault()
-        setShowSearch(!useStore.getState().showSearch)
+        handleToggleSearchBox()
       }
     }
     window.addEventListener('keydown', handleGlobalKeyDown)
     return () => window.removeEventListener('keydown', handleGlobalKeyDown)
-  }, [setShowSearch])
+  }, [handleToggleSearchBox])
 
   const handleDoSearch = async (kw) => {
     if (!searchProviderRef.current?.search) return []
@@ -74,6 +153,10 @@ export function ReaderView() {
 
   const handleJumpToSearchResult = (result) => {
     if (searchProviderRef.current?.jumpTo) {
+      if (!preSearchPositionRef.current) {
+        preSearchPositionRef.current = capturePreSearchPosition()
+      }
+      hasJumpedInSearchRef.current = true
       searchProviderRef.current.jumpTo(result)
     }
   }
@@ -352,8 +435,11 @@ export function ReaderView() {
       jumpToRef.current = null
       getPositionRef.current = null
       getTtsBlocksRef.current = null
+      preSearchPositionRef.current = null
+      hasJumpedInSearchRef.current = false
+      setShowSearch(false)
     }
-  }, [currentBook?.id, currentBook?.format, currentBook?.novelUrl])
+  }, [currentBook?.id, currentBook?.format, currentBook?.novelUrl, setShowSearch])
 
   // 加载书签、笔记和进度
   useEffect(() => {
@@ -598,7 +684,7 @@ export function ReaderView() {
               {/* 书内搜索 */}
               <button
                 className={`reader-toolbar-btn ${showSearch ? 'active' : ''}`}
-                onClick={() => setShowSearch(!showSearch)}
+                onClick={handleToggleSearchBox}
                 title="书内搜索 (Ctrl+F)"
                 id="btn-inbook-search"
                 style={{ background: '#ffffff', border: '1px solid #d0d0d0', color: '#333333' }}
@@ -821,7 +907,7 @@ export function ReaderView() {
           {/* 书内搜索 */}
           <button
             className={`reader-toolbar-btn ${showSearch ? 'active' : ''}`}
-            onClick={() => setShowSearch(!showSearch)}
+            onClick={handleToggleSearchBox}
             title="书内搜索 (Ctrl+F)"
             id="btn-inbook-search"
           >
@@ -1033,7 +1119,7 @@ export function ReaderView() {
         {showInfoModal && <BookInfoModal book={currentBook} onClose={() => setShowInfoModal(false)} />}
         <InBookSearchModal
           isOpen={showSearch}
-          onClose={() => setShowSearch(false)}
+          onClose={handleCloseSearchBox}
           onSearch={handleDoSearch}
           onJumpTo={handleJumpToSearchResult}
           isSearching={isSearching}

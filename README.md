@@ -1,10 +1,16 @@
-# YouQian书籍阅读器 📚 (V2.2.32)
+# YouQian书籍阅读器 📚 (V2.2.33)
 
-[![Version](https://img.shields.io/badge/version-2.2.32-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-2.2.33-blue.svg)](package.json)
 [![Platform](https://img.shields.io/badge/platform-Windows-lightgrey.svg)](package.json)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](package.json)
 
 **YouQian书籍阅读器 (YouQian Reader)** 是一款专为极致阅读体验打造的跨时代桌面电子书阅读器。它完美支持 **EPUB, MOBI, AZW3, PDF, TXT** 等主流格式，配备如实体纸质书般优雅的双栏流式排版，拥有毫秒级瞬开响应与极速翻页交互。
+
+---
+
+## 🚀 V2.2.33 关闭书内搜索位置确认与原先阅读位置秒级回溯 (Release Notes)
+* **关闭搜索框智能弹窗询问**：在阅读中通过 `Ctrl+F` 或搜索浮窗跳转到其他位置后，关闭搜索框时自动弹出选择弹窗：「1、留在现在的位置」「2、否、返回原先阅读的位置」（若未发生位置跳转则静默关闭不打扰）；
+* **全格式原先阅读位置精准回溯**：统一在打开搜索瞬间快照原先阅读锚点；同步补齐 `OnlineNovelReader` 的精确页码与垂直滚动偏移快照及还原能力（支持同章与跨章还原），确保在线追更与本地 EPUB/TXT/PDF/MOBI/AZW3 均能毫秒级准确回到搜索前的那一页。
 
 ---
 

@@ -897,26 +897,27 @@ export function OnlineNovelReader({
     }
   }, [chapterContent, updatePageInfo, settings.layoutMode, settings.fontSize, settings.lineHeight, settings.fontFamily])
 
-  // 3. 注册工具栏与系统能力接口 (TTS、定位、书签等)
+  // 3. 注册工具栏与系统能力接口 (TTS、获取位置)
   useEffect(() => {
-    // 注册给书签取位置
-    registerGetPosition?.(() => ({
-      chapterIndex: currentChapterIndex,
-      chapterTitle: chapters[currentChapterIndex]?.title || '',
-      scrollTop: contentContainerRef.current?.scrollTop || 0
-    }))
+    // 注册给书签与搜索恢复取精确位置
+    registerGetPosition?.(() => {
+      const totalP = Math.max(1, totalPages)
+      const pct = chapters.length > 0
+        ? (currentChapterIndex + (pageIndex + 1) / totalP) / chapters.length
+        : 0
+      const cleanTitle = cleanDisplayChapterTitle(
+        convertChinese(chapters[currentChapterIndex]?.title || '', settings?.chineseConversion),
+        book?.title,
+        isBbsBookSource(book)
+      ) || `第 ${currentChapterIndex + 1} 章`
 
-    // 注册给书签/笔记秒级精准跳转
-    registerJumpTo?.((target) => {
-      if (!target) return
-      if (typeof target.chapterIndex === 'number' && target.chapterIndex !== currentChapterIndex) {
-        loadChapter(target.chapterIndex).then(() => {
-          if (target.selectedText && contentContainerRef.current) {
-            scrollToText(target.selectedText)
-          }
-        })
-      } else if (target.selectedText && contentContainerRef.current) {
-        scrollToText(target.selectedText)
+      return {
+        label: !isVerticalMode ? `${cleanTitle} · 第 ${pageIndex + 1}/${totalP} 页` : cleanTitle,
+        chapterIndex: currentChapterIndex,
+        chapterTitle: chapters[currentChapterIndex]?.title || '',
+        pageIndex,
+        scrollTop: contentContainerRef.current?.scrollTop || 0,
+        percentage: Math.min(1, Math.max(0, pct))
       }
     })
 
@@ -930,7 +931,7 @@ export function OnlineNovelReader({
         element: p
       })).filter(b => b.text.length > 0)
     })
-  }, [currentChapterIndex, chapters, chapterContent])
+  }, [currentChapterIndex, chapters, chapterContent, pageIndex, totalPages, isVerticalMode, settings?.chineseConversion, book, registerGetPosition, registerGetTtsBlocks])
 
   const scrollToText = (text) => {
     if (!contentContainerRef.current || !text) return
@@ -1094,7 +1095,41 @@ export function OnlineNovelReader({
     }
   }, [triggerSearchHighlight])
 
-  // 跨章跳转完成加载且段落排版稳定后，自动执行章内偏移量定位
+  // 恢复当前章内的精确阅读位置（支持页码、滚动偏移与划线文本，用于返回原位置/书签跳转）
+  const restorePositionInCurrentChapter = useCallback((target) => {
+    if (!target) return
+    setActiveSearchHighlight(null)
+
+    if (target.selectedText && contentContainerRef.current) {
+      scrollToText(target.selectedText)
+      return
+    }
+
+    const ctx = latestSearchContextRef.current
+    const containerEl = contentContainerRef.current
+    if (!containerEl) return
+
+    if (ctx.isVerticalMode) {
+      if (typeof target.scrollTop === 'number') {
+        containerEl.scrollTop = Math.max(0, target.scrollTop)
+      }
+      ctx.reportProgress?.(0, 1)
+      return
+    }
+
+    const measureEl = measureContainerRef.current
+    if (measureEl && typeof target.pageIndex === 'number') {
+      const pageW = Math.max(300, containerEl.clientWidth || 860)
+      const totalNow = Math.max(1, Math.ceil((measureEl.scrollWidth - 12) / pageW))
+      const safePage = Math.min(totalNow - 1, Math.max(0, target.pageIndex))
+      pendingPageRef.current = safePage
+      setTotalPages(totalNow)
+      setPageIndex(safePage)
+      ctx.reportProgress?.(safePage, totalNow)
+    }
+  }, [])
+
+  // 跨章跳转完成加载且段落排版稳定后，自动执行章内偏移量定位或原先位置还原
   useEffect(() => {
     const pending = pendingSearchJumpRef.current
     if (!pending || loading) return
@@ -1102,13 +1137,32 @@ export function OnlineNovelReader({
 
     const timer = setTimeout(() => {
       if (pendingSearchJumpRef.current?.chapterIndex === currentChapterIndex) {
-        const targetRes = pendingSearchJumpRef.current.res
+        const currentPending = pendingSearchJumpRef.current
         pendingSearchJumpRef.current = null
-        executeJumpInCurrentChapter(targetRes)
+        if (currentPending.restoreTarget) {
+          restorePositionInCurrentChapter(currentPending.restoreTarget)
+        } else {
+          executeJumpInCurrentChapter(currentPending.res)
+        }
       }
     }, 90)
     return () => clearTimeout(timer)
-  }, [loading, chapterContent, paragraphs, currentChapterIndex, settings.layoutMode, settings.fontSize, settings.lineHeight, settings.fontFamily, executeJumpInCurrentChapter])
+  }, [loading, chapterContent, paragraphs, currentChapterIndex, settings.layoutMode, settings.fontSize, settings.lineHeight, settings.fontFamily, executeJumpInCurrentChapter, restorePositionInCurrentChapter])
+
+  // 注册统一精准跳转定位器（书签、笔记、关闭搜索后返回原先阅读位置）
+  useEffect(() => {
+    registerJumpTo?.((target) => {
+      if (!target) return
+      const ctx = latestSearchContextRef.current
+      if (typeof target.chapterIndex === 'number' && target.chapterIndex !== ctx.currentChapterIndex) {
+        pendingSearchJumpRef.current = { chapterIndex: target.chapterIndex, restoreTarget: target }
+        ctx.loadChapter?.(target.chapterIndex, ctx.chapters, false, false, true)
+      } else {
+        pendingSearchJumpRef.current = null
+        restorePositionInCurrentChapter(target)
+      }
+    })
+  }, [registerJumpTo, restorePositionInCurrentChapter])
 
   // 注册在线阅读器书内全书搜索能力（目录标题 + 当前章内存正文 + 本地离线缓存章节）
   useEffect(() => {
